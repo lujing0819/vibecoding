@@ -1,0 +1,170 @@
+"""实现项目文件读写与 Docker 隔离执行之间的安全桥接。"""
+
+from __future__ import annotations
+
+import asyncio
+import re
+import shlex
+import shutil
+from pathlib import Path
+
+from deepagents.backends import FilesystemBackend
+from deepagents.backends.protocol import EditResult, ExecuteResponse, SandboxBackendProtocol, WriteResult
+from deepagents_docker import DockerSandbox
+
+
+SANDBOX_ROOT = Path(__file__).resolve().parent / "sandbox"
+DENIED_FILE_NAMES = frozenset({".env"})
+DENIED_FILE_SUFFIXES = frozenset({".key", ".pem", ".p12", ".pfx"})
+
+
+class ProjectDockerBackend(FilesystemBackend, SandboxBackendProtocol):
+    """Edit the project directly, but execute only explicitly named files in Docker."""
+
+    def __init__(
+        self,
+        project_root: str | Path,
+        *,
+        docker: DockerSandbox | None = None,
+    ) -> None:
+        """绑定项目根与沙箱暂存目录，并按资源限制创建 Docker 容器。"""
+        self.project_root = Path(project_root).resolve()
+        self.sandbox_root = SANDBOX_ROOT
+        self.sandbox_root.mkdir(parents=True, exist_ok=True)
+        super().__init__(root_dir=self.project_root, virtual_mode=True)
+        self._docker = docker or DockerSandbox(
+            shared_dir=self.sandbox_root,
+            allow_outbound_traffic=False,
+            timeout=120,
+            max_output_bytes=100_000,
+            memory="512m",
+            cpus=1.0,
+            pids_limit=128,
+        )
+
+    @property
+    def id(self) -> str:
+        """返回底层 Docker 沙箱的唯一标识。"""
+        return self._docker.id
+
+    def write(self, file_path: str, content: str) -> WriteResult:
+        """写入目标内容并维护相关状态。"""
+        if _is_container_path(file_path):
+            return WriteResult(error="/shared 是容器路径，文件工具不得在项目中创建 shared 目录")
+        return super().write(file_path, content)
+
+    def edit(
+        self,
+        file_path: str,
+        old_string: str,
+        new_string: str,
+        replace_all: bool = False,
+    ) -> EditResult:
+        """拒绝伪造的容器路径后，在项目目录内执行字符串替换。"""
+        if _is_container_path(file_path):
+            return EditResult(error="/shared 是容器路径，文件工具不得访问项目 shared 目录")
+        return super().edit(file_path, old_string, new_string, replace_all)
+
+    def execute(self, command: str, *, timeout: int | None = None) -> ExecuteResponse:
+        """执行经过校验的操作并返回结果。"""
+        normalized_command = self._normalize_container_paths(command)
+        self.stage_command_files(normalized_command)
+        return self._docker.execute(normalized_command, timeout=timeout)
+
+    async def aexecute(self, command: str, *, timeout: int | None = None) -> ExecuteResponse:
+        """在线程中执行同步 Docker 命令，避免阻塞异步 Agent。"""
+        return await asyncio.to_thread(self.execute, command, timeout=timeout)
+
+    def stage_command_files(self, command: str) -> tuple[str, ...]:
+        """Stage only existing project files explicitly named by the command."""
+        self._clear_sandbox()
+        staged: list[str] = []
+        tokens = shlex.split(command, posix=True)
+        for token in tokens:
+            source = self._command_file(token)
+            if source is None:
+                continue
+            relative = source.relative_to(self.project_root)
+            target = self.sandbox_root / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, target)
+            staged.append(relative.as_posix())
+        for source in self._inline_python_imports(tokens):
+            relative = source.relative_to(self.project_root)
+            target = self.sandbox_root / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, target)
+            staged.append(relative.as_posix())
+        return tuple(dict.fromkeys(staged))
+
+    def close(self) -> None:
+        """释放当前对象持有的资源。"""
+        self._docker.close()
+
+    def _clear_sandbox(self) -> None:
+        """清空上次命令的暂存文件，保证每次执行只看到本次必要内容。"""
+        for child in self.sandbox_root.iterdir():
+            if child.is_dir() and not child.is_symlink():
+                shutil.rmtree(child)
+            else:
+                child.unlink(missing_ok=True)
+
+    def _command_file(self, token: str) -> Path | None:
+        """把命令参数解析为安全项目文件；密钥、目录和越界路径返回 None。"""
+        if not token or token.startswith("-"):
+            return None
+        relative_token = _shared_relative_path(token) or token
+        candidate = (self.project_root / relative_token).resolve()
+        if candidate.name in DENIED_FILE_NAMES or candidate.suffix.lower() in DENIED_FILE_SUFFIXES:
+            return None
+        if candidate == self.sandbox_root or self.sandbox_root in candidate.parents:
+            return None
+        if self.project_root not in candidate.parents or not candidate.is_file():
+            return None
+        return candidate
+
+    def _normalize_container_paths(self, command: str) -> str:
+        """兼容 /shared 虚拟路径，并明确拒绝不存在的 /workspace。"""
+        if re.search(r"(?<!\w)/workspace(?:/|\b)", command):
+            raise ValueError("沙箱项目根目录是 /shared，不存在 /workspace；请使用项目相对路径")
+        return re.sub(r"(?<!\w)/shared/(?:\./)*", "", command)
+
+    def _inline_python_imports(self, tokens: list[str]) -> tuple[Path, ...]:
+        """从 python -c 源码提取直接导入的项目模块，补充必要暂存文件。"""
+        if "-c" not in tokens:
+            return ()
+        index = tokens.index("-c")
+        if index + 1 >= len(tokens):
+            return ()
+        script = tokens[index + 1]
+        modules = set(re.findall(r"(?:^|[;\n])\s*import\s+([A-Za-z_]\w*)", script))
+        modules.update(re.findall(r"(?:^|[;\n])\s*from\s+([A-Za-z_]\w*)\s+import\s+", script))
+        sources: list[Path] = []
+        for module in sorted(modules):
+            candidates = (
+                self.project_root / f"{module}.py",
+                self.project_root / module / "__init__.py",
+            )
+            source = next((candidate.resolve() for candidate in candidates if candidate.is_file()), None)
+            if source is not None and self.project_root in source.parents:
+                sources.append(source)
+        return tuple(sources)
+
+
+def _is_container_path(file_path: str) -> bool:
+    """判断文件工具参数是否错误地使用了容器 /shared 路径。"""
+    normalized = file_path.replace("\\", "/").lstrip("/")
+    return normalized == "shared" or normalized.startswith("shared/")
+
+
+def _shared_relative_path(value: str) -> str | None:
+    """将 /shared 下的容器路径转换为项目相对路径。"""
+    normalized = value.replace("\\", "/")
+    if normalized == "/shared":
+        return "."
+    if not normalized.startswith("/shared/"):
+        return None
+    relative = normalized.removeprefix("/shared/")
+    while relative.startswith("./"):
+        relative = relative[2:]
+    return relative

@@ -1,0 +1,9 @@
+{
+  "_comment": [
+    "这是当前 workspace 的 cdex 项目配置文件。",
+    "system_prompt 只从本文件读取，不会读取 ~/.cdex/config.json 中的同名字段。",
+    "请把项目特有的技术栈、编码约束和验收要求填写到 system_prompt。",
+    "JSON 不支持 // 注释，因此说明文字使用 _comment 字段保存。"
+  ],
+  "system_prompt": ""
+}

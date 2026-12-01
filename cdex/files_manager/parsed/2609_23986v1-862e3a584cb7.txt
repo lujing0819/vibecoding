@@ -1,0 +1,1505 @@
+Jev-Mem: System-One-Controlled Agentic Memory for Efficient AI Agents
+Dongming Jiang, Yi Li, Bingzhe Li*
+Department of Computer Science, The University of Texas at Dallas
+{dongming.jiang, yi.li3, bingzhe.li}@utdallas.edu
+Abstract
+Agentic memory is becoming essential for long-
+horizon AI agents, yet many existing systems
+rely on autoregressive LLMs to control how
+memories are organized, retrieved, and used,
+placing expensive generation on the critical
+path of memory operations. We introduceJev-
+Mem, a new agentic memory architecture in-
+spired by System-One/System-Two cognition.
+System One captures fast, lightweight decision-
+making, whereas System Two performs slower,
+deliberative reasoning. Jev-Mem brings this
+division of labor to agentic memory through a
+dedicated System-One control plane, a struc-
+tured multi-relational memory plane, and a
+System-Two reasoning plane. The System-
+One controller governs memory typing and re-
+lational organization during construction, and
+dynamically performs query routing, retrieval-
+budget allocation, graph traversal, candidate
+scoring, and adaptive stopping during retrieval.
+System Two is invoked only for complex rea-
+soning and answer synthesis. This design im-
+proves both memory effectiveness and system
+efficiency: on LoCoMo Jev-Mem achieves an
+overall LLM-as-a-Judge score of 0.777, an
+11.0% relative improvement over the strongest
+baseline, while reducing memory construction
+time to 158 s, a 6.6× speedup over the fastest
+competing memory system, and lowering aver-
+age query latency to 0.93 s, a 36.7% reduction.
+The code of Jev-Mem is publicly available.1
+1 Introduction
+Large language model (LLM) agents are increas-
+ingly expected to operate as persistent systems over
+long interaction horizons, supporting applications
+such as coding assistants, personal agents, research
+agents, and autonomous workflows (Brown et al.,
+2020; Achiam et al., 2023; Wei et al., 2022). Such
+agents typically interleave reasoning with tool invo-
+cation and environment actions (Yao et al., 2023b;
+*Corresponding author
+1https://github.com/libingzheren/Jev-Mem
+Schick et al., 2023), and operate over multi-step
+environments such as interactive web platforms
+and software repositories (Zhou et al., 2024; Yang
+et al., 2024). During these interactions, agents con-
+tinuously accumulate user preferences, task history,
+and environment knowledge, quickly exceeding
+what can be maintained within a fixed context win-
+dow (Beltagy et al., 2020; Liu et al., 2024; Press
+et al., 2021). Enlarging the nominal context length
+does not by itself resolve this problem, since mod-
+els do not reliably exploit all positions of a long
+input (Hsieh et al., 2024), and long-term interac-
+tive settings introduce additional indexing, retrieval,
+and reading challenges (Lee et al., 2024; Wu et al.,
+2024; Hu et al., 2026). To remain effective over
+time, agents therefore need mechanisms that can
+retain useful experience beyond the prompt and re-
+cover it when needed. This requirement has made
+agentic memorywhich has the ability to preserve,
+organize, update, and retrieve past experience (Xu
+et al., 2025; Nan et al., 2025; Chhikara et al., 2025;
+Jiang et al., 2026a; Liu et al., 2026; Jiang et al.,
+2026c).
+Recent work has transformed agentic memory
+from passive storage into an active and structured
+component of LLM agents. Early systems mainly
+store past interactions and retrieve them through
+semantic similarity, while newer approaches se-
+lectively retain salient information, consolidate re-
+peated observations, and organize memory across
+hierarchical stores. Procedural memory further cap-
+tures reusable skills, distilled experience, and re-
+curring workflows (Wang et al., 2023; Zhao et al.,
+2024; Wang et al., 2025). More recent relational
+approaches represent memories through knowledge
+graphs or multiple graph views, enabling retrieval
+over semantic, temporal, causal, and entity relation-
+ships rather than isolated memory fragments. As
+memory becomes richer, however, controlling it
+becomes increasingly expensive. Persistent agents
+must repeatedly decide what to store, update, con-
+arXiv:2609.23986v1  [cs.AI]  21 Sep 2026
+
+nect, retrieve, and when to stop searching. Existing
+systems typically rely on either fixed heuristics or
+general-purpose autoregressive LLMs: the former
+are efficient but inflexible, while the latter provide
+semantic flexibility at the cost of repeated token
+generation. As these decisions appear throughout
+memory construction and retrieval, memory con-
+trol itself can become a major source of latency and
+inference overhead.
+This observation leads us to reconsider agentic
+memory through the lens ofSystem One and Sys-
+tem Two, a distinction drawn from dual-process
+accounts of human reasoning that separate fast,
+automatic processing from slower and more delib-
+erative thought (Evans, 2008). Many memory oper-
+ations including memory typing, relation judgment,
+query routing, candidate scoring, and stopping are
+structured, high-frequency decisions that naturally
+fit lightweight System-One computation, while evi-
+dence synthesis and final answer generation remain
+better suited to System Two. Jev (TypeSafe AI,
+2026) makes such a separation practical by produc-
+ing typed probabilistic decisions without autore-
+gressive generation. Yet several questions remain:
+How should System One be integrated across the
+memory lifecycle? How can a weaker reasoner
+control memory without hurting downstream accu-
+racy? What memory structure and retrieval process
+best support lightweight control?
+Inspired by this observation, we proposeJev-
+Mem, a new System-One/System-Two architec-
+ture that treats memory control itself as a first-
+class systems layer. Unlike existing agentic mem-
+ory systems that rely on heuristics or repeatedly
+invoke autoregressive LLMs throughout memory
+construction and retrieval, Jev-Mem introduces a
+dedicated System-One control plane that handles
+high-frequency structured decisions, a shared struc-
+tured memory data plane, and a System-Two rea-
+soning plane reserved for complex synthesis and
+answer generation. This separation redesigns the
+full memory lifecycle: on the write path, System
+One performs memory typing, redundancy filtering,
+and semantic, temporal, causal, and entity relation
+construction; on the read path, it performs query
+routing, retrieval-budget allocation, graph traversal,
+candidate scoring, evidence assessment, and adap-
+tive stopping. By moving these frequent decisions
+out of the generative reasoning loop, Jev-Mem re-
+duces unnecessary autoregressive inference while
+still preserving strong reasoning capability through
+System Two. Jev provides one concrete realization
+oₜ
+(observations)
+write / update
+qₜ
+(query / task)
+read (query) relevant evidence Eₜ
+Eₜ
+(evidence)oₜ(response / action)
+new experience
+(e.g., successful answer,
+user feedback)
+1InteractionUser / Environment Inputs
+User query / dialogue
+“How did we approach
+this before?”
+Environment observations
+e.g., perception,
+sensor data, documents
+Tasks / goals
+e.g., solve a task,
+achieve an objective
+2Memory Updatestore, organize, update
+Mₜ₊₁ = U(Mₜ, qₜ, oₜ)
+3Agentic Memory
+Evolving Memory Mₜ
+Past experiences
+e.g., conversations, decisions
+User preferences
+e.g., style, interests, constraints
+Events & temporal context
+e.g., timelines, milestones
+Relations / knowledge
+e.g., entities, links, causal facts
+long-term, structured, queryable memory
+4Retrieval + Reasoning
+Retrieval
+Eₜ = R(qₜ, Mₜ)
+LLM Reasoning
+oₜ = L(qₜ, Eₜ)
+Figure 1: Workflow of agentic memory.
+of the System-One controller through typed proba-
+bilistic decisions, but the key novelty of Jev-Mem
+is the architectural separation of lightweight mem-
+ory control from deliberative reasoning across both
+memory construction and retrieval.
+We make four main contributions.
+• We identify an opportunity to leverage
+System-One-style lightweight decision-
+making to enable more efficient agentic
+memory.
+• We introduceJev-Mem, a System-
+One/System-Two architecture that separates
+lightweight structured memory control from
+expensive generative reasoning.
+• We develop a unified System-One control
+plane for both memory construction and re-
+trieval, including multi-relational organiza-
+tion, query routing, adaptive graph traversal,
+candidate scoring, and stopping.
+• Jev-Mem achieves the best overall accuracy
+while also delivering the highest efficiency
+among state-of-the-art baselines.
+2 Background and Motivation
+2.1 Agentic Memory
+Figure 1 demonstrates the workflow of agnetic
+memory. Let an agent maintain an evolving mem-
+ory Mt. At interaction step t, a query qt retrieves
+relevant evidence
+Et =R(q t, Mt)(1)
+which is then provided to a language model for
+reasoning and response generation:
+
+ot =L(q t, Et)(2)
+The resulting interaction may subsequently up-
+date the memory:
+Mt+1 =U(M t, qt, ot)(3)
+Agentic memory has evolved from simple re-
+trieval over stored interaction histories toward in-
+creasingly active memory management. Modern
+systems may selectively organize observations, in-
+fer relationships among memories, consolidate in-
+formation, route queries across different memory
+structures, and adapt retrieval based on the current
+query. As a result, memory is no longer only a
+passive store accessed by a retrieval function. It
+increasingly behaves as a dynamic subsystem that
+continuously makes decisions about how informa-
+tion should be organized and accessed.
+This shift introduces an important systems ques-
+tion that has received comparatively less atten-
+tion:what computational mechanism should ex-
+ecute these memory-management decisions?Both
+memory update U and retrieval R contain frequent
+semantic decisions. During memory construction,
+the system must determine how new information
+should be characterized and connected to existing
+knowledge. During retrieval, it must determine
+where to search, which candidates are useful, how
+much additional search is warranted, and when suf-
+ficient evidence has been collected.
+External retrieval has long served as a mecha-
+nism for augmenting parametric language-model
+knowledge with non-parametric stores, through
+dense retrievers, retrieval-augmented pre-training,
+and retrieval-augmented generation (Karpukhin
+et al., 2020; Guu et al., 2020; Lewis et al., 2020;
+Borgeaud et al., 2022; Izacard et al., 2022). Agen-
+tic memory inherits much of this machinery, but
+differs in that its store is written by the agent’s own
+interaction history and must be maintained and re-
+organized over time rather than fixed in advance.
+A closely related line of work studies adaptive
+control in retrieval-augmented generation. Rather
+than applying the same retrieval procedure to ev-
+ery query, active and adaptive methods dynami-
+cally determine whether retrieval is needed, when
+additional evidence should be acquired, or which
+retrieval strategy a given query warrants (Trivedi
+et al., 2023; Jiang et al., 2023; Asai et al., 2023;
+Jeong et al., 2024). These results motivate view-
+ing retrieval as a controlled decision process rather
+than a fixed top-k operation. Jev-Mem builds on
+this view, and extends the same principle from evi-
+dence acquisition to the broader memory lifecycle,
+including memory construction, query routing, bud-
+get allocation, graph traversal, and stopping.
+Jev-Mem focuses on this memory-control layer.
+Rather than treating these decisions as inciden-
+tal components embedded inside prompts or fixed
+heuristics, we make them an explicit part of the
+memory architecture.
+2.2 The Opportunity for System-One Memory
+Control
+A key observation is that many memory-control
+operations aresemantic but not generative. Dur-
+ing memory construction, the system may need to
+classify a memory or infer its relation to existing
+information; during retrieval, it may need to route
+a query, score candidates, or decide when to stop.
+These decisions typically produce bounded outputs
+such as labels, probabilities, or scores rather than
+free-form text.
+Using an autoregressive LLM for such high-
+frequency decisions is therefore unnecessarily ex-
+pensive: even simple judgments require token-by-
+token generation, formatting, and parsing. Because
+these operations repeatedly appear on the mem-
+ory critical path, their overhead can accumulate
+quickly.
+More broadly, cost-aware LLM inference sys-
+tems have shown that different requests need not re-
+ceive identical amounts of model computation. Cas-
+cading and routing approaches dynamically allo-
+cate requests across models of differing cost to im-
+prove the cost–quality tradeoff (Chen et al., 2024;
+Ong et al., 2025), and speculative decoding uses a
+small model to draft tokens that a larger model only
+verifies (Leviathan et al., 2023). Jev-Mem applies
+a related systems principle at a finer granularity:
+rather than routing only complete user requests
+between models, it separates frequent, bounded
+memory-control decisions from open-ended gener-
+ative and deliberative reasoning.
+This creates a natural opportunity for a System-
+One/System-Two design: use lightweight struc-
+tured prediction for frequent memory-control de-
+cisions, while reserving System Two for complex
+reasoning and answer synthesis.
+
+memory candidates
+stop update evidence
+continue
+1Write
+2Memory Plane
+3Retrieve
+Observation Jev Typing
+Shared vector + keyword index Consolidation
+Query Jev Routing Anchors Evidence Check Expansion Jev Scoring
+System Two
+Candidate Search
+ JevRelations
+ Insert Memory
+Semantic
+ Temporal
+ Causal
+ Entity
+Answer
+Figure 2: Overview of Jev-Mem. A lightweight System-One control plane manages memory construction and
+adaptive retrieval, while System Two is reserved for complex reasoning and answer synthesis.
+3 Jev-Mem Algorithm Design
+Jev-Mem redesigns agentic memory around a clear
+separation between fast memory control and delib-
+erative reasoning. As illustrated in Figure 2, the ar-
+chitecture consists of three components: a System-
+One controller, a shared memory data plane, and a
+System-Two reasoning model. Rather than relying
+on an autoregressive LLM to manage every mem-
+ory operation, the System-One controller makes
+lightweight, structured decisions throughout both
+writing and retrieval. The memory plane maintains
+canonical observations together with semantic, tem-
+poral, causal, and entity relations, while System
+Two is reserved for answer synthesis and other
+operations that require open-ended generation or
+deeper reasoning.
+This architecture unifies memory construction
+and retrieval under the same control mechanism.
+On the write path, Jev-Mem preserves observations,
+assigns memory types, selects candidate memo-
+ries, and determines how new observations should
+connect to the existing multi-relational memory.
+On the read path, it routes each query to the most
+relevant relational views, allocates retrieval effort,
+checks evidence sufficiency, expands the graph
+when necessary, and scores newly discovered can-
+didates in an iterative feedback loop. By treating
+both workflows as coordinated System-One con-
+trol processes, Jev-Mem replaces a collection of
+isolated heuristics and repeated LLM calls with a
+single, adaptive memory-management architecture.
+Let an observation be
+ot = (xt, τt, µt)(4)
+where xt denotes its content, τt an optional times-
+tamp, andµ t its provenance. Jev-Mem maintains
+Mt =
+
+Vt,{E gt }g∈G , Ivect , Ilext
+
+(5)
+where
+G={semantic,temporal,causal,entity}(6)
+All relational views share the same canonical mem-
+ory nodes Vt; multiple typed edges may connect the
+same pair of memories, while the vector and lexical
+indexes provide complementary entry points into
+the same memory space.
+3.1 Typed System-One Memory Control
+The central abstraction of Jev-Mem is a typed
+System-One controller J(S,Q) , where S is struc-
+tured state and Q is a batch of explicit decision
+questions. The controller produces either probabil-
+ities for independent propositions or a distribution
+over mutually exclusive alternatives. For example,
+it can estimate whether two memories are seman-
+tically related, whether a candidate is relevant to
+the current query, or whether the retrieved evidence
+is sufficient. When exactly one action is required,
+it selects among predefined alternatives such as
+temporal relations.
+This interface is intentionally different from free-
+form LLM prompting. Each decision exposes a
+small, known output space, allowing Jev-Mem
+to represent memory control directly as probabil-
+ities rather than generating intermediate natural-
+language reasoning and subsequently parsing it.
+Moreover, decisions sharing the same state can be
+evaluated together in a single batched invocation.
+The same interface governs both the write and
+read paths. On the write path, it controls memory
+
+typing and relation construction. On the read path,
+it performs query routing, candidate evaluation,
+and stopping. This shared control plane is a key
+architectural property of Jev-Mem: memory is not
+constructed by one collection of heuristics and re-
+trieved by another, but instead managed throughout
+its lifecycle through the same System-One decision
+abstraction.
+3.2 System-One-Guided Memory
+Construction
+For each valid observation, Jev-Mem creates one
+canonical memory node and selectively constructs
+relations around it. The current design preserves
+observations rather than making an irreversible
+learned store-or-discard decision at ingestion time.
+This prevents information that appears unimpor-
+tant initially from being permanently lost before
+a future query reveals its relevance. Selectivity is
+instead introduced when memory structure is con-
+structed and later when memory is retrieved.
+The controller first predicts four overlapping
+memory characteristics:
+t(v) = (tepisodic, tsemantic, tprocedural, tpreference)
+(7)
+These scores annotate the node rather than assign-
+ing it to a single mutually exclusive category. The
+canonical node retains the original observation,
+provenance, timestamp, embedding, entities, and
+type scores.
+A central challenge is determining how a new ob-
+servation relates to an increasingly large memory.
+Comparing it against every existing node would
+make controller cost grow directly with memory
+size. Jev-Mem therefore separatescandidate dis-
+coveryfromrelation judgment. Deterministic re-
+trieval first combines vector similarity, lexical over-
+lap, shared entities, and temporal proximity to iden-
+tify at mostK w candidates:
+C(v) = TopKu∈Vt scand(v, u)(8)
+The System-One controller then evaluates only
+these candidate pairs.
+For every pair (v, u), Jev estimates semantic
+relatedness, directional causal influence, same-
+episode membership, and, when necessary, entity
+equivalence. Whenever reliable structured informa-
+tion is already available, Jev-Mem avoids unnec-
+essary learned inference. Timestamp ordering di-
+rectly creates temporal relations, while exact shared
+identifiers directly create entity relations. When
+temporal order is implicit, the controller instead
+chooses among before, after, during, contains, over-
+laps, same_time, and unknown.
+An inferred edge of type g is inserted only when
+P(g|v, u)≥θ rel (9)
+Because relations are independent views over a
+common memory space, the same pair of nodes
+may simultaneously exhibit semantic, temporal,
+causal, and entity relationships. This differs from
+assigning each memory to a single graph or dupli-
+cating the same observation across several memory
+stores. The write path is
+ot →type→candidates→relations→ M t
+(10)
+This design improves memory quality in two
+ways. First, preserving canonical observations
+avoids premature information loss. Second, selec-
+tive relation construction suppresses unnecessary
+graph connectivity while retaining relations that
+can later support semantic, temporal, causal, or
+entity-based reasoning.
+Periodic maintenance further examines a
+bounded neighborhood for redundancy, contradic-
+tion, obsolescence, and useful additional links.
+These decisions enrich the memory structure with-
+out removing the original evidence. If a higher-
+level textual abstraction is required, the control
+plane may explicitly escalate an approved merge
+or promotion to System Two; generation is there-
+fore an optional consequence of a structured con-
+trol decision rather than the default mechanism for
+memory maintenance.
+3.3 Adaptive System-One Retrieval
+Jev-Mem treats retrieval as a closed-loop control
+process rather than a single top-k search. Given a
+query q, the controller first predicts the relevance
+of each relational view,
+p(q) ={pg(q)}g∈G (11)
+together with a multi-hop requirement h(q) and
+a recency importance score r(q). Because these
+probabilities are evaluated independently, a query
+may activate several graph views simultaneously
+instead of being assigned to one discrete retrieval
+intent.
+A relation type is active when
+pg(q)≥θ act (12)
+
+Given a total graph-expansion budget B, Jev-Mem
+distributes search effort according to the predicted
+graph needs:
+wg(q) = pg(q)γP
+j∈A(q) pj(q)γ (13)
+where A(q) denotes the active graphs and γ con-
+trols the concentration of the allocation. After as-
+signing a feasible minimum budget m to active
+graphs, the remaining budget is distributed propor-
+tionally:
+bg =m+LRound g [(B−m|A(q)|)w g(q)](14)
+The multi-hop prediction further determines the
+allowed traversal depth,
+D(q) = min{Dmax,max (1,⌈Dmaxh(q)⌉)}
+(15)
+This probabilistic routing mechanism serves two
+purposes. It avoids spending equal retrieval effort
+on relations that are unlikely to help the current
+query, while still allowing multiple forms of ev-
+idence to be explored when a question requires
+them.
+Anchor retrieval.Before graph traversal, Jev-
+Mem identifies high-quality entry points using both
+semantic and lexical retrieval. Vector and keyword
+rankings are fused through reciprocal-rank fusion:
+sRRF(v, q) =
+X
+L∈{Lvec,Llex}:v∈L
+1
+κ+ rankL(v)
+(16)
+where κ= 60. The highest-ranked nodes initialize
+the visited set and search frontier. Hybrid anchors
+provide robust starting points before the controller
+begins more expensive graph reasoning.
+Evidence-guided expansion.After each re-
+trieval round d, Jev-Mem evaluates the current ev-
+idence set Ed. Instead of blindly continuing until
+a fixed graph depth or node count is reached, the
+controller estimates
+sd :evidence sufficiency,(17)
+ud :expected utility of further retrieval,(18)
+md :missing required evidence,(19)
+cd :unresolved contradiction.(20)
+Retrieval terminates with sufficient evidence when
+sd ≥θ suff ∧m d < θcont ∧c d < θcont (21)
+It may also terminate when
+ud < θcont (22)
+indicating that additional traversal is unlikely to
+improve the evidence even if the current evidence
+is not fully sufficient.
+This stopping mechanism is important for both
+efficiency and retrieval quality. Stopping too early
+risks missing necessary evidence, whereas uncon-
+trolled expansion introduces irrelevant memories
+that can distract downstream reasoning. Jev-Mem
+therefore explicitly models both evidence complete-
+ness and the expected benefit of further search.
+When additional evidence is needed, Jev-Mem
+expands neighboring nodes under the relation-
+specific budgets bg and global limits on nodes,
+edges, depth, controller calls, and latency. Each
+candidate v is then evaluated by the System-One
+controller along four complementary dimensions:
+query relevance av, relation usefulness ℓv, infor-
+mation novelty nv, and support for the current evi-
+dencec v.
+These System-One predictions are combined
+with deterministic retrieval signals. For a candi-
+date reached through graph type g, the transition
+score is
+s(v|q, E d) = 1P5
+i=1 λi
+
+λ1zv +λ 2av +λ 3pg(q)ℓv
++λ4nv +λ 5(πe +c v)/2
+
+(23)
+where zv denotes embedding similarity and πe is
+the stored edge weight. If timestamps are avail-
+able, the score is adjusted using the query-specific
+recency prediction:
+ρv = 11 + max(0, τ∗ −τ v)/day (24)
+es(v) =s(v) + 0.1r(q)ρv
+1 + 0.1r(q) (25)
+The top W candidates form the next beam and
+are added to the accumulated evidence. Retrieval
+therefore follows an iterative feedback loop:
+route→retrieve→assess
+→expand→reassess (26)
+This process differs fundamentally from fixed
+top-k retrieval or static graph traversal. The re-
+lational views being explored, the allocation of
+search effort, the candidates retained at each round,
+and the decision to continue all depend on the query
+and on the evidence already collected. In this sense,
+
+retrieval itself becomes a System-One-controlled
+decision process.
+Once retrieval terminates, the highest-scoring K
+memories are passed to the System-Two LLM:
+y= SystemTwo(q, E)(27)
+System Two performs the final synthesis over the
+selected evidence but is not involved in normal
+graph routing, candidate expansion, or stopping de-
+cisions. Jev-Mem therefore concentrates expensive
+autoregressive reasoning where it is most valuable
+while using fast structured control to improve the
+quality and efficiency of the evidence supplied to
+it.
+The control overhead remains explicitly
+bounded. A normal write requires one batched
+typing request and, when candidates exist, one
+batched relation request over at most Kw memory
+pairs. A query requires one routing request and,
+for each retrieval round, at most one evidence
+assessment and one batched candidate-scoring
+request. Independent limits on graph expansions,
+inspected edges, visited nodes, depth, controller
+invocations, and elapsed time prevent the control
+process itself from growing without bound.
+4 Experiments
+We conduct comprehensive experiments to eval-
+uate Jev-Mem along two dimensions: reasoning
+effectiveness and system efficiency. We examine
+whether System-One-controlled memory construc-
+tion and retrieval improve long-horizon question an-
+swering, and whether separating fast memory con-
+trol from System-Two reasoning reduces the over-
+head of building and accessing persistent memory.
+Accordingly, we report answer accuracy together
+with memory construction time and per-query la-
+tency.
+4.1 Experimental Setup
+Datasets.We evaluate long-term conversational
+memory on two widely used benchmarks.Lo-
+CoMo(Maharana et al., 2024) contains ultra-
+long multi-session conversations and evaluates an
+agent’s ability to recover information requiring tem-
+poral, causal, and cross-session reasoning.
+Baselines.We compare Jev-Mem with representa-
+tive long-term memory approaches using the same
+backbone answer model whenever applicable.
+• Full Context: provides the complete conversa-
+tion history directly to the LLM without external
+memory.
+• A-MEM(Xu et al., 2025): dynamically orga-
+nizes and evolves memories based on agent ex-
+periences.
+• Nemori(Nan et al., 2025): structures conver-
+sational memory through episodic segmentation
+and graph-based retrieval.
+• MemoryOS(Kang et al., 2025a): organizes per-
+sistent memory using a hierarchical multi-level
+architecture.
+• MAGMA(Jiang et al., 2026a): represents memo-
+ries through multiple semantic, temporal, causal,
+and entity relations for structured retrieval.
+• Jev-Mem (ours): uses a System-One controller
+to construct and adaptively retrieve from a multi-
+relational memory, while reserving the LLM for
+final reasoning and answer synthesis.
+Metrics.We evaluate Jev-Mem from both accuracy
+and system-efficiency perspectives. For reasoning
+quality, we use the LLM-as-a-Judge score (Zheng
+et al., 2023), which measures whether the gener-
+ated answer is correct with respect to the refer-
+ence answer. For system efficiency, we report total
+memory construction time and average per-query
+latency. Memory construction time measures the
+end-to-end cost of building the persistent memory
+from the conversation history, while query latency
+measures the average time required to retrieve rel-
+evant evidence and produce an answer for each
+query. Together, these metrics capture both the ef-
+fectiveness and runtime efficiency of the proposed
+memory architecture.
+4.2 Overall Performance
+Table 1 summarizes the performance of Jev-Mem
+and the baselines on LoCoMo. Jev-Mem achieves
+the highest overall LLM-as-a-Judge score of 0.777,
+compared with 0.700 for the strongest baseline,
+corresponding to an 11.0% relative improvement.
+The gains are also consistent across question types:
+Jev-Mem performs best in five of the six categories
+and matches the best result on temporal reasoning.
+The improvement is especially clear on queries
+that require stronger retrieval and evidence selec-
+tion. On Multi-Hop questions, Jev-Mem reaches
+0.625, compared with 0.569 for the strongest base-
+line. On Open-Domain questions, it achieves 0.610,
+substantially higher than the best baseline score of
+0.517. The largest gain appears in the Adversarial
+category, where Jev-Mem reaches 0.962, compared
+with 0.742 for the strongest baseline. Jev-Mem also
+
+Table 1: Performance on the LoCoMo benchmark evaluated using the LLM-as-a-Judge metric. Higher scores
+indicate better performance. LLM model is based on gpt-4o-mini.
+Method Multi-Hop Temporal Open-Domain Single-Hop Adversarial Overall
+Full Context 0.468 0.562 0.486 0.630 0.205 0.481
+A-MEM 0.495 0.474 0.385 0.653 0.616 0.580
+MemoryOS 0.552 0.422 0.504 0.674 0.428 0.553
+Nemori 0.569 0.649 0.485 0.764 0.325 0.590
+MAGMA 0.5280.6500.517 0.776 0.742 0.700
+Jev-Mem 0.6230.6370.618 0.802 0.962 0.777
+Table 2: System efficiency comparison with total mem-
+ory build time (in seconds) and average query latency
+(in seconds).
+Method Build Time (s) Latency (s)
+Full Context N/A 1.74
+A-MEM 3636 2.26
+MemoryOS 3276 32.68
+Nemori 1044 2.59
+MAGMA 1404 1.47
+Jev-Mem 158 0.93
+achieves the highest Single-Hop score of 0.797 and
+matches the best Temporal score of 0.650.
+These results indicate that Jev-Mem improves
+performance across a broad range of memory-
+intensive queries rather than specializing in a single
+reasoning pattern. The largest gains appear when
+the system must combine evidence across multiple
+memories or distinguish relevant information from
+plausible but misleading distractors. Jev-Mem ad-
+dresses these cases through adaptive memory con-
+trol: it estimates which relational views are useful
+for each query, allocates retrieval effort accordingly,
+evaluates candidate memories during traversal, and
+decides when the collected evidence is sufficient.
+As a result, retrieval is adapted to the needs of each
+query instead of following a fixed search strategy,
+allowing the reasoning model to operate on a more
+relevant and focused evidence set.
+4.3 Efficiency of System-One Memory
+Control
+Table 2 compares the system efficiency of Jev-Mem
+with the baselines in terms of total memory con-
+struction time and average query latency. Jev-Mem
+achieves substantial improvements in both stages.
+Its total memory build time is only 158 seconds,
+compared with 1,044 seconds for the fastest com-
+peting memory system, corresponding to an 84.9%
+reduction, or a 6.6 × speedup. The gap is even
+larger compared with A-MEM and MemoryOS,
+whose memory construction requires more than
+3,000 seconds.
+Jev-Mem also achieves the lowest query latency,
+requiring only 0.93 seconds per query on average.
+This is 36.7% lower than the fastest memory-based
+baseline at 1.47 seconds, and 46.6% lower than
+directly processing the full context at 1.74 seconds.
+In contrast, MemoryOS requires 32.68 seconds per
+query, highlighting the substantial runtime over-
+head that memory management can introduce when
+complex processing remains on the retrieval path.
+The efficiency gains reflect the separation
+of memory control from autoregressive reason-
+ing in Jev-Mem. During memory construction,
+lightweight typed decisions are batched over a
+bounded candidate set rather than repeatedly in-
+voking a general-purpose LLM for free-form mem-
+ory processing. During retrieval, System-One con-
+trol performs query routing, candidate evaluation,
+and evidence checking, while graph exploration is
+constrained by explicit search budgets. Adaptive
+stopping further avoids unnecessary traversal once
+sufficient evidence has been collected. Together,
+these mechanisms reduce the computational over-
+head of both constructing and accessing long-term
+memory.
+Notably, the efficiency improvement does not
+come at the expense of reasoning quality. As shown
+in Table 1, Jev-Mem simultaneously achieves the
+highest overall accuracy on LoCoMo. These results
+demonstrate that separating fast memory control
+from System-Two reasoning can improve both the
+effectiveness and the efficiency of agentic memory.
+5 Conclusion
+We presentJev-Mem, a System-One/System-Two
+architecture for efficient agentic memory. Jev-Mem
+uses lightweight structured prediction for high-
+
+frequency memory-control decisions and reserves
+System Two for complex reasoning and answer syn-
+thesis. On LoCoMo, Jev-Mem achieves the best
+overall accuracy and efficiency among the evalu-
+ated baselines, reaching an LLM-as-a-Judge score
+of 0.777, a memory construction time of 158 s, and
+an average query latency of 0.93 s. These results
+show that separating memory control from genera-
+tive reasoning is a promising direction for building
+more effective and efficient long-horizon agents.
+References
+Josh Achiam, Steven Adler, Sandhini Agarwal, Lama
+Ahmad, Ilge Akkaya, Florencia Leoni Aleman,
+Diogo Almeida, Janko Altenschmidt, Sam Altman,
+Shyamal Anadkat, et al. 2023. Gpt-4 technical report.
+arXiv preprint arXiv:2303.08774.
+Akari Asai, Zeqiu Wu, Yizhong Wang, Avirup Sil, and
+Hannaneh Hajishirzi. 2023. Self-rag: Learning to
+retrieve, generate, and critique through self-reflection.
+Preprint, arXiv:2310.11511.
+Iz Beltagy, Matthew E Peters, and Arman Cohan. 2020.
+Longformer: The long-document transformer.arXiv
+preprint arXiv:2004.05150.
+Maciej Besta, Nils Blach, Ales Kubicek, Robert Ger-
+stenberger, Michal Podstawski, Lukas Gianinazzi,
+Joanna Gajda, Tomasz Lehmann, Hubert Niewiadom-
+ski, Piotr Nyczyk, and Torsten Hoefler. 2024. Graph
+of thoughts: Solving elaborate problems with large
+language models.Proceedings of the AAAI Confer-
+ence on Artificial Intelligence, 38(16):17682–17690.
+Sebastian Borgeaud, Arthur Mensch, Jordan Hoffmann,
+Trevor Cai, Eliza Rutherford, Katie Millican, George
+van den Driessche, Jean-Baptiste Lespiau, Bogdan
+Damoc, Aidan Clark, Diego de Las Casas, Aure-
+lia Guy, Jacob Menick, Roman Ring, Tom Henni-
+gan, Saffron Huang, Loren Maggiore, Chris Jones,
+Albin Cassirer, and 9 others. 2022. Improving lan-
+guage models by retrieving from trillions of tokens.
+Preprint, arXiv:2112.04426.
+Tom Brown, Benjamin Mann, Nick Ryder, Melanie
+Subbiah, Jared D Kaplan, Prafulla Dhariwal, Arvind
+Neelakantan, Pranav Shyam, Girish Sastry, Amanda
+Askell, et al. 2020. Language models are few-shot
+learners.Advances in neural information processing
+systems, 33:1877–1901.
+Lingjiao Chen, Matei Zaharia, and James Zou. 2024.
+FrugalGPT: How to use large language models while
+reducing cost and improving performance.Trans-
+actions on Machine Learning Research. Featured
+Certification.
+Prateek Chhikara, Dev Khant, Saket Aryan, Taranjeet
+Singh, and Deshraj Yadav. 2025. Mem0: Building
+production-ready ai agents with scalable long-term
+memory.arXiv preprint arXiv:2504.19413.
+Darren Edge, Ha Trinh, Newman Cheng, Joshua
+Bradley, Alex Chao, Apurva Mody, Steven Truitt,
+Dasha Metropolitansky, Robert Osazuwa Ness, and
+Jonathan Larson. 2024. From local to global: A
+graph rag approach to query-focused summarization.
+arXiv preprint arXiv:2404.16130.
+Jonathan St. B. T. Evans. 2008. Dual-processing ac-
+counts of reasoning, judgment, and social cogni-
+tion.Annual Review of Psychology, 59(V olume 59,
+2008):255–278.
+Jizhan Fang, Xinle Deng, Haoming Xu, Ziyan Jiang,
+Yuqi Tang, Ziwen Xu, Shumin Deng, Yunzhi Yao,
+Mengru Wang, Shuofei Qiao, et al. 2026. Lightmem:
+Lightweight and efficient memory-augmented gen-
+eration. InInternational Conference on Learning
+Representations, volume 2026, pages 98706–98729.
+Zirui Guo, Lianghao Xia, Yanhua Yu, Tu Ao, and Chao
+Huang. 2025. LightRAG: Simple and fast retrieval-
+augmented generation. InFindings of the Associa-
+tion for Computational Linguistics: EMNLP 2025,
+pages 10746–10761, Suzhou, China. Association for
+Computational Linguistics.
+Bernal Jiménez Gutiérrez, Yiheng Shu, Weijian Qi,
+Sizhe Zhou, and Yu Su. 2025. From rag to memory:
+Non-parametric continual learning for large language
+models.arXiv preprint arXiv:2502.14802.
+Kelvin Guu, Kenton Lee, Zora Tung, Panupong Pasu-
+pat, and Ming-Wei Chang. 2020. Realm: Retrieval-
+augmented language model pre-training.Preprint,
+arXiv:2002.08909.
+Cheng-Ping Hsieh, Simeng Sun, Samuel Kriman, Shan-
+tanu Acharya, Dima Rekesh, Fei Jia, and Boris Gins-
+burg. 2024. RULER: What’s the real context size of
+your long-context language models? InFirst Confer-
+ence on Language Modeling.
+Yuanzhe Hu, Yu Wang, and Julian McAuley. 2026. Eval-
+uating memory in llm agents via incremental multi-
+turn interactions.Preprint, arXiv:2507.05257.
+Gautier Izacard, Patrick Lewis, Maria Lomeli, Lu-
+cas Hosseini, Fabio Petroni, Timo Schick, Jane
+Dwivedi-Yu, Armand Joulin, Sebastian Riedel, and
+Edouard Grave. 2022. Atlas: Few-shot learning
+with retrieval augmented language models.Preprint,
+arXiv:2208.03299.
+Soyeong Jeong, Jinheon Baek, Sukmin Cho, Sung Ju
+Hwang, and Jong Park. 2024. Adaptive-RAG: Learn-
+ing to adapt retrieval-augmented large language mod-
+els through question complexity. InProceedings of
+the 2024 Conference of the North American Chap-
+ter of the Association for Computational Linguistics:
+Human Language Technologies (Volume 1: Long
+Papers), pages 7036–7050, Mexico City, Mexico. As-
+sociation for Computational Linguistics.
+Dongming Jiang, Yi Li, Guanpeng Li, and Bingzhe
+Li. 2026a. Magma: A multi-graph based agentic
+memory architecture for ai agents.arXiv preprint
+arXiv:2601.03236.
+
+Dongming Jiang, Yi Li, Guanpeng Li, Qiannan Li, and
+Bingzhe Li. 2026b. Hage: Harnessing agentic mem-
+ory via rl-driven weighted graph evolution.arXiv
+preprint arXiv:2605.09942.
+Dongming Jiang, Yi Li, Songtao Wei, Jinxin Yang,
+Ayushi Kishore, Alysa Zhao, Dingyi Kang, Xu Hu,
+Feng Chen, Qiannan Li, et al. 2026c. Anatomy of
+agentic memory: Taxonomy and empirical analysis
+of evaluation and system limitations.arXiv preprint
+arXiv:2602.19320.
+Zhengbao Jiang, Frank Xu, Luyu Gao, Zhiqing Sun,
+Qian Liu, Jane Dwivedi-Yu, Yiming Yang, Jamie
+Callan, and Graham Neubig. 2023. Active retrieval
+augmented generation. InProceedings of the 2023
+Conference on Empirical Methods in Natural Lan-
+guage Processing, pages 7969–7992, Singapore. As-
+sociation for Computational Linguistics.
+Bernal Jimenez Gutierrez, Yiheng Shu, Yu Gu, Michi-
+hiro Yasunaga, and Yu Su. 2024. Hipporag: Neu-
+robiologically inspired long-term memory for large
+language models.Advances in Neural Information
+Processing Systems, 37:59532–59569.
+Jiazheng Kang, Mingming Ji, Zhe Zhao, and Ting Bai.
+2025a. Memory os of ai agent.arXiv preprint
+arXiv:2506.06326.
+Jiazheng Kang, Mingming Ji, Zhe Zhao, and Ting Bai.
+2025b. Memory os of ai agent.arXiv preprint
+arXiv:2506.06326.
+Vladimir Karpukhin, Barlas Oguz, Sewon Min, Patrick
+Lewis, Ledell Wu, Sergey Edunov, Danqi Chen, and
+Wen-tau Yih. 2020. Dense passage retrieval for open-
+domain question answering. InProceedings of the
+2020 Conference on Empirical Methods in Natural
+Language Processing (EMNLP), pages 6769–6781,
+Online. Association for Computational Linguistics.
+Kuang-Huei Lee, Xinyun Chen, Hiroki Furuta, John
+Canny, and Ian Fischer. 2024. A human-inspired
+reading agent with gist memory of very long contexts.
+arXiv preprint arXiv:2402.09727.
+Yaniv Leviathan, Matan Kalman, and Yossi Matias.
+2023. Fast inference from transformers via spec-
+ulative decoding.Preprint, arXiv:2211.17192.
+Patrick Lewis, Ethan Perez, Aleksandra Piktus, Fabio
+Petroni, Vladimir Karpukhin, Naman Goyal, Hein-
+rich Küttler, Mike Lewis, Wen-tau Yih, Tim Rock-
+täschel, et al. 2020. Retrieval-augmented generation
+for knowledge-intensive nlp tasks.Advances in neu-
+ral information processing systems, 33:9459–9474.
+Jiaqi Liu, Yaofeng Su, Peng Xia, Siwei Han, Zeyu
+Zheng, Cihang Xie, Mingyu Ding, and Huaxiu Yao.
+2026. Simplemem: Efficient lifelong memory for
+llm agents.arXiv preprint arXiv:2601.02553.
+Nelson F Liu, Kevin Lin, John Hewitt, Ashwin Paran-
+jape, Michele Bevilacqua, Fabio Petroni, and Percy
+Liang. 2024. Lost in the middle: How language mod-
+els use long contexts.Transactions of the Association
+for Computational Linguistics, 12:157–173.
+Adyasha Maharana, Dong-Ho Lee, Sergey Tulyakov,
+Mohit Bansal, Francesco Barbieri, and Yuwei
+Fang. 2024. Evaluating very long-term conver-
+sational memory of llm agents.arXiv preprint
+arXiv:2402.17753.
+Jiayan Nan, Wenquan Ma, Wenlong Wu, and Yize
+Chen. 2025. Nemori: Self-organizing agent mem-
+ory inspired by cognitive science.arXiv preprint
+arXiv:2508.03341.
+Isaac Ong, Amjad Almahairi, Vincent Wu, Wei-Lin Chi-
+ang, Tianhao Wu, Joseph E. Gonzalez, M Waleed
+Kadous, and Ion Stoica. 2025. RouteLLM: Learning
+to route LLMs from preference data. InThe Thir-
+teenth International Conference on Learning Repre-
+sentations.
+Charles Packer, Vivian Fang, Shishir_G Patil, Kevin
+Lin, Sarah Wooders, and Joseph_E Gonzalez. 2023.
+Memgpt: Towards llms as operating systems.
+Joon Sung Park, Joseph O’Brien, Carrie Jun Cai, Mered-
+ith Ringel Morris, Percy Liang, and Michael S Bern-
+stein. 2023. Generative agents: Interactive simulacra
+of human behavior. InProceedings of the 36th an-
+nual acm symposium on user interface software and
+technology, pages 1–22.
+Ofir Press, Noah A Smith, and Mike Lewis. 2021.
+Train short, test long: Attention with linear biases
+enables input length extrapolation.arXiv preprint
+arXiv:2108.12409.
+Parth Sarthi, Salman Abdullah, Aditi Tuli, Shubh
+Khanna, Anna Goldie, and Christopher D Manning.
+2024. RAPTOR: Recursive abstractive processing
+for tree-organized retrieval. InThe Twelfth Interna-
+tional Conference on Learning Representations.
+Timo Schick, Jane Dwivedi-Yu, Roberto Dessì, Roberta
+Raileanu, Maria Lomeli, Luke Zettlemoyer, Nicola
+Cancedda, and Thomas Scialom. 2023. Toolformer:
+Language models can teach themselves to use tools.
+Preprint, arXiv:2302.04761.
+Noah Shinn, Federico Cassano, Ashwin Gopinath,
+Karthik Narasimhan, and Shunyu Yao. 2023. Re-
+flexion: Language agents with verbal reinforcement
+learning.Advances in Neural Information Process-
+ing Systems, 36:8634–8652.
+Haoran Tan, Zeyu Zhang, Chen Ma, Xu Chen, Quanyu
+Dai, and Zhenhua Dong. 2025. Membench: Towards
+more comprehensive evaluation on the memory of
+llm-based agents.arXiv preprint arXiv:2506.21605.
+Harsh Trivedi, Niranjan Balasubramanian, Tushar
+Khot, and Ashish Sabharwal. 2023. Interleav-
+ing retrieval with chain-of-thought reasoning for
+knowledge-intensive multi-step questions.Preprint,
+arXiv:2212.10509.
+
+TypeSafe AI. 2026. Typesafe ai. https://typesafe.
+ai/.
+Guanzhi Wang, Yuqi Xie, Yunfan Jiang, Ajay Man-
+dlekar, Chaowei Xiao, Yuke Zhu, Linxi Fan, and
+Anima Anandkumar. 2023. V oyager: An open-ended
+embodied agent with large language models.arXiv
+preprint arXiv:2305.16291.
+Zhiruo Wang, Jiayuan Mao, Daniel Fried, and Graham
+Neubig. 2025. Agent workflow memory.
+Jason Wei, Xuezhi Wang, Dale Schuurmans, Maarten
+Bosma, Fei Xia, Ed Chi, Quoc V Le, Denny Zhou,
+et al. 2022. Chain-of-thought prompting elicits rea-
+soning in large language models.Advances in neural
+information processing systems, 35:24824–24837.
+Jason Weston and Sainbayar Sukhbaatar. 2023. Sys-
+tem 2 attention (is something you might need too).
+Preprint, arXiv:2311.11829.
+Di Wu, Hongwei Wang, Wenhao Yu, Yuwei Zhang,
+Kai-Wei Chang, and Dong Yu. 2024. Longmemeval:
+Benchmarking chat assistants on long-term interac-
+tive memory.arXiv preprint arXiv:2410.10813.
+Yilin Xiao, Zhehan Zhu, Yujing Zhang, Jin Chen, Zijin
+Hong, Luyao Zhuang, Qinggang Zhang, Shengyuan
+Chen, Xiaocao Ouyang, Lingfei Ren, et al. 2026.
+Zero-mem: Zero-token memory operations for llm
+agents.arXiv preprint arXiv:2607.29377.
+Wujiang Xu, Zujie Liang, Kai Mei, Hang Gao, Jun-
+tao Tan, and Yongfeng Zhang. 2025. A-mem:
+Agentic memory for llm agents.arXiv preprint
+arXiv:2502.12110.
+John Yang, Carlos E Jimenez, Alexander Wettig, Kil-
+ian Lieret, Shunyu Yao, Karthik R Narasimhan, and
+Ofir Press. 2024. SWE-agent: Agent-computer inter-
+faces enable automated software engineering. InThe
+Thirty-eighth Annual Conference on Neural Informa-
+tion Processing Systems.
+Shunyu Yao, Dian Yu, Jeffrey Zhao, Izhak Shafran,
+Thomas L. Griffiths, Yuan Cao, and Karthik
+Narasimhan. 2023a. Tree of thoughts: Deliber-
+ate problem solving with large language models.
+Preprint, arXiv:2305.10601.
+Shunyu Yao, Jeffrey Zhao, Dian Yu, Nan Du, Izhak
+Shafran, Karthik Narasimhan, and Yuan Cao. 2023b.
+React: Synergizing reasoning and acting in language
+models.Preprint, arXiv:2210.03629.
+Andrew Zhao, Daniel Huang, Quentin Xu, Matthieu
+Lin, Yong-Jin Liu, and Gao Huang. 2024. Ex-
+pel: Llm agents are experiential learners.Preprint,
+arXiv:2308.10144.
+Lianmin Zheng, Wei-Lin Chiang, Ying Sheng, Siyuan
+Zhuang, Zhanghao Wu, Yonghao Zhuang, Zi Lin,
+Zhuohan Li, Dacheng Li, Eric Xing, et al. 2023.
+Judging llm-as-a-judge with mt-bench and chatbot
+arena.Advances in neural information processing
+systems, 36:46595–46623.
+Wanjun Zhong, Lianghong Guo, Qiqi Gao, He Ye, and
+Yanlin Wang. 2024. Memorybank: Enhancing large
+language models with long-term memory. InPro-
+ceedings of the AAAI Conference on Artificial Intelli-
+gence, volume 38, pages 19724–19731.
+Shuyan Zhou, Frank F. Xu, Hao Zhu, Xuhui Zhou,
+Robert Lo, Abishek Sridhar, Xianyi Cheng, Tianyue
+Ou, Yonatan Bisk, Daniel Fried, Uri Alon, and Gra-
+ham Neubig. 2024. Webarena: A realistic web envi-
+ronment for building autonomous agents.Preprint,
+arXiv:2307.13854.
+
+A Appendix
+A.1 Related Work
+From memory storage to active memory man-
+agement.Early work on agent memory estab-
+lished that long-term interaction requires more
+than retaining raw conversation history. Generative
+Agents (Park et al., 2023) maintain an experience
+stream and periodically synthesize higher-level re-
+flections, while Reflexion (Shinn et al., 2023) stores
+linguistic feedback in episodic memory to improve
+future decisions. MemoryBank (Zhong et al., 2024)
+introduces long-term updating and forgetting, and
+MemGPT (Packer et al., 2023) manages infor-
+mation across different memory tiers through an
+operating-system-inspired virtual context. These
+systems shift memory from passive storage toward
+an active component that selects, transforms, and
+reuses past experience. A parallel line of work re-
+tains reusable behavior rather than conversational
+content: V oyager (Wang et al., 2023) accumulates
+a persistent skill library for an embodied agent,
+ExpeL (?) distills transferable insights from past
+trajectories, and Agent Workflow Memory (?) in-
+duces reusable workflows from prior action se-
+quences. ReadAgent (Lee et al., 2024) takes a
+different route, compressing very long inputs into
+gist memories that are revisited on demand. Bench-
+marks such as LongMemEval (Wu et al., 2024),
+MemBench (Tan et al., 2025), and MemoryAgent-
+Bench (Hu et al., 2026) measure how well such
+systems retain and use information across long in-
+teractive horizons.
+Structured and evolving agentic memory.Re-
+cent work increasingly organizes memory into
+richer and more adaptive structures. A-MEM (Xu
+et al., 2025) constructs interconnected memory
+notes and allows their representations to evolve
+as new information arrives. Mem0 (Chhikara
+et al., 2025) dynamically extracts and consolidates
+salient information and further explores graph-
+based memory for relational structure. Memo-
+ryOS (Kang et al., 2025b) organizes information
+across short-, mid-, and long-term memory tiers,
+while Nemori (Nan et al., 2025) structures inter-
+actions into coherent episodes and distills higher-
+level knowledge from them. Graph-based ap-
+proaches further capture relationships that can-
+not be represented by semantic similarity alone.
+MAGMA (Jiang et al., 2026a), for example, or-
+ganizes memories through semantic, temporal,
+causal, and entity relations. HAGE (Jiang et al.,
+2026b) extends this direction with a weighted multi-
+relational graph in which query-conditioned rout-
+ing and reinforcement learning jointly optimize
+relation features and traversal behavior, allowing
+retrieval paths to adapt to downstream reason-
+ing objectives. Related structure also appears in
+retrieval systems that are not themselves agent-
+memory architectures: RAPTOR (Sarthi et al.,
+2024) builds recursive abstractive summary trees,
+GraphRAG (Edge et al., 2024) constructs entity
+graphs and community summaries to answer global
+queries, and LightRAG (Guo et al., 2025) pairs
+graph structure with incremental updates for ef-
+ficiency. HippoRAG (Jimenez Gutierrez et al.,
+2024) and its continual-learning extension (Gutiér-
+rez et al., 2025) make the link to memory more ex-
+plicit, using graph-based association over a persis-
+tent non-parametric store. These systems share rep-
+resentational machinery with agentic memory, but
+target retrieval over a given corpus rather than the
+maintenance of an agent’s own accumulating ex-
+perience, and they do not define the multi-relation
+semantics used here. Together, these systems show
+a broader shift from static memory stores toward
+structured, evolving, and query-adaptive memory
+representations.
+Adaptive retrieval and memory access.Retrieval-
+augmented generation established external stores as
+a way to supplement parametric knowledge (Lewis
+et al., 2020; Guu et al., 2020; Izacard et al.,
+2022). Later work made the retrieval proce-
+dure itself adaptive: IRCoT (Trivedi et al., 2023)
+interleaves retrieval with chain-of-thought steps,
+FLARE (Jiang et al., 2023) triggers retrieval dur-
+ing generation when the model becomes uncertain,
+Self-RAG (Asai et al., 2023) learns when to retrieve
+and how to critique the evidence it obtains, and
+Adaptive-RAG (Jeong et al., 2024) selects among
+retrieval strategies according to question complex-
+ity. These methods control evidence acquisition
+within a single generation episode: whether, when,
+and how much to retrieve from a corpus that they
+do not modify. Jev-Mem shares the view of re-
+trieval as a learned, query-dependent decision, but
+situates that control in the agent-memory lifecycle,
+where the store is itself written and reorganized by
+the controller and where the decisions also include
+what to admit, how new information relates to ex-
+isting memory, which relational view to traverse,
+and when to stop.
+Efficiency of agent memory.As memory ar-
+chitectures become more sophisticated, the com-
+
+putation required to construct, maintain, and re-
+trieve memory has emerged as an equally impor-
+tant concern. SimpleMem (Liu et al., 2026) im-
+proves efficiency through semantic compression,
+asynchronous consolidation, and query-adaptive
+retrieval. LightMem (Fang et al., 2026) similarly
+separates lightweight online processing from more
+expensive memory consolidation and reduces the
+amount of computation required during interac-
+tion. More aggressively, Zero-Mem (Xiao et al.,
+2026) removes LLM generation from intermedi-
+ate memory operations and retrieves directly over
+structured representations. These works demon-
+strate that memory quality and memory cost must
+be considered jointly rather than treating memory
+management as negligible compared with final an-
+swer generation. A complementary body of sys-
+tems work reduces LLM inference cost directly,
+through model cascades and learned routers that
+dispatch each request to a model of appropriate
+capability (Chen et al., 2024; Ong et al., 2025).
+These concerns are distinct: lowering the cost of
+the memory pipeline, choosing which model an-
+swers a request, and controlling the fine-grained
+decisions taken inside the memory lifecycle. Jev-
+Mem targets the last of these.
+System-One and System-Two computation.The
+terminology we adopt originates in dual-process
+accounts of human reasoning, which distinguish
+fast, automatic processing from slower and more
+effortful deliberation (Evans, 2008). We use this
+distinction as an analogy for how computation is
+allocated, not as a claim that the underlying mech-
+anisms correspond. Analogous separations have
+been explored in LLM systems: System 2 Atten-
+tion (Weston and Sukhbaatar, 2023) inserts an ex-
+plicit reconsideration step before answering, while
+Tree of Thoughts (Yao et al., 2023a) and Graph of
+Thoughts (Besta et al., 2024) spend additional struc-
+tured search at test time on problems that reward
+deliberation. These methods allocate deliberative
+computation within a single reasoning episode. Jev-
+Mem instead applies the distinction architecturally,
+to the memory subsystem itself.
+Memory control as a systems abstraction.Jev-
+Mem builds on these developments but focuses on a
+different architectural question:how should the de-
+cisions that govern memory be executed?Existing
+work has primarily improved what is stored, how
+memories are organized, or how retrieval is per-
+formed. Jev-Mem instead treats memory control
+itself as a first-class systems plane. Inspired by the
+System-One/System-Two distinction, it separates
+fast, structured memory decisions from deliberative
+language generation. A System-One controller gov-
+erns both sides of the memory lifecycle—including
+memory typing, relation construction, query rout-
+ing, retrieval-budget allocation, candidate scoring,
+evidence assessment, and adaptive stopping—over
+a shared structured memory plane, while System
+Two is reserved for synthesis and complex reason-
+ing. This design provides a common control ab-
+straction across memory construction and retrieval,
+targeting both reasoning quality and system effi-
+ciency rather than optimizing either stage in isola-
+tion.
+B Jev Prompts for Memory Writing and
+Retrieval
+This section describes the typed prompts used by
+Jev-Mem to construct and retrieve conversational
+memory. The quoted instructions and criteria are
+reproduced from the implementation, with candi-
+date index 0 instantiated where applicable. The
+memories below are fictional and illustrate the re-
+quest structure; no scores or retrieval outcomes are
+presented as measured Jev predictions.
+B.1 Typed interface and request state
+Jev-Mem submits a shared state object
+and a batch of typed questions through
+TypeSafeClient.system_one. Each Noul
+specifies a binary proposition using an instruction
+and explicit true and false criteria. Its returned
+value lies in [0, 1]. These model-reported values
+are not assumed to be calibrated probabilities.
+Multiple Nouls are evaluated as independent
+propositions rather than mutually exclusive labels;
+for example, an observation may be both episodic
+and semantic. Independence here concerns the
+question formulation, not statistical independence
+of the returned scores.
+Question identifiers are bookkeeping keys and
+are not themselves model input. Consequently, ev-
+ery instruction names the state fields it uses. For
+candidate index i, relation and traversal keys are
+prefixed with pair_i_ and candidate_i_, respec-
+tively. Questions in a batch do not consume one
+another’s answers. Choice is used when alterna-
+tives are mutually exclusive, as in the consolidation
+representation decision below; it returns a selected
+label and an option distribution.
+Our running example contains memory m1, ob-
+
+served on 14 May 2024 at 10:00: "Mira: My old
+bicycle broke.", and memory m2, observed on 16
+May 2024 at 10:00: "Mira: I bought a new bicycle
+yesterday because my old one broke." Both have
+entity identifiers Mira and bicycle. The query
+is "When did Mira buy a new bicycle, and why?"
+Memory objects passed to Jev containid, content,
+timestamp, and entities; the timestamp records
+when the statement was observed, rather than nec-
+essarily when the event occurred.
+B.2 Memory writing
+The active profile disables admission filter-
+ing ( admission_enabled=false). Every valid
+nonempty observation therefore enters the write
+path; memory-type scores do not decide whether
+it is retained. The typing request contains
+state = {"observation": text} and four
+Nouls: episodic, semantic, procedural, and
+preference. The following two templates illus-
+trate event and preference typing.
+Event typingepisodic(Noul).
+Instruction:Does observation describe a par-
+ticular experience or event involving a partici-
+pant?
+true:A specific past, current or planned event,
+even if its exact time is unstated.
+false:Only a general fact, procedure or prefer-
+ence with no particular event.
+Preference typingpreference(Noul).
+Instruction:Does observation express a partic-
+ipant’s preference, aversion or habitual choice?
+true:An attributable like, dislike, preferred op-
+tion or habitual choice.
+false:An isolated action alone, another person’s
+unattributed preference, or no preference evi-
+dence.
+After typing, deterministic vector, keyword, en-
+tity and timestamp signals select at most 10 ex-
+isting candidate memories. A relation request
+contains new_memory and a candidates list. For
+the running example, new_memory is m2 and
+candidates[0] is m1. The request batches seman-
+tic association and both causal directions; entity
+alias resolution is added only when exact entity
+identifiers do not already match.
+Semantic relationsemantic(Noul).
+Instruction:Compare new_memory.content
+with candidates[0].content. Would a seman-
+tic link between these observations help retrieve a
+shared specific topic or fact?
+true:A specific shared topic, fact or event makes
+the connection useful.
+false:Only generic conversational vocabulary or
+no meaningful semantic connection.
+Directed causal relationcaused_by(Noul).
+Instruction:Compare new_memory.content
+with candidates[0].content. Does the candi-
+date event cause, enable or explain the event in
+new_memory.content?
+true:The supplied accounts support this direction
+of causal influence.
+false:Only similarity, chronology, a shared entity,
+or insufficient causal evidence.
+A returned relation score of at least 0.60 creates
+the corresponding typed edge. For caused_by, the
+direction is candidate to new memory;causes tests
+the reverse direction. The causal criteria explicitly
+distinguish causal support from shared topics or
+mere chronology. Exact entity intersections are
+linked deterministically. In the example, the shared
+entity identifiers therefore make an alias-resolution
+prompt unnecessary.
+B.3 Periodic consolidation
+Every 20 successful Jev writes, the active profile
+evaluates candidate pairs for consolidation. Four
+Nouls assess redundancy, contradiction, obsoles-
+cence and link usefulness; the following Choice
+selects a representation. This is a separate post-
+insertion decision, not an admission filter.
+Representation choice representation
+(Choice).
+Instruction:Compare new_memory.content
+with candidates[0].content. Which represen-
+tation best fits the relationship between these two
+observations? Judge from the supplied accounts;
+do not assume answers to other questions.
+keep_separate:Contradictory accounts, unique
+details that a combined representation would lose,
+or distinct facts/events without a supported gen-
+eral pattern.
+merge:Compatible accounts of the same fact
+or event can be combined without losing unique
+details.
+promote:Distinct repeated episodes explicitly
+support a stable general pattern suitable for se-
+mantic abstraction; prefer this over merge for re-
+peated events.
+uncertain:Insufficient evidence to choose a safe
+combined or separate representation.
+Consolidation preserves raw observations. The
+normal periodic path records decisions and links; it
+does not automatically replace source memories. A
+caller-supplied System-Two summarizer can create
+
+a new representation only when merge or promote
+is selected with probability at least 0.85 and the
+contradiction score is below 0.85. The selected-
+option probability, rather than a separate confidence
+summary, controls this threshold.
+B.4 Retrieval routing and candidate scoring
+The routing request contains only query. Six
+Nouls estimate semantic, temporal, causal and
+entity needs, together with multi_hop_need and
+recency_importance. The following templates
+illustrate time-sensitive and explanatory retrieval.
+A query may activate several graph types simulta-
+neously.
+Temporal routingtemporal(Noul).
+Instruction:Does answering query require event
+dates, durations, ordering or changes over time?
+true:A time relation is needed to answer cor-
+rectly.
+false:Dates or ordering are incidental to the an-
+swer.
+Causal routingcausal(Noul).
+Instruction:Does answering query require ex-
+plaining a cause, motivation, enabling condition
+or effect?
+true:Causal or explanatory evidence is needed.
+false:Only factual association or chronology is
+requested.
+The active profile uses a total graph-expansion
+budget of 80. Graphs with positive need scores of
+at least 0.10 receive a minimum allocation of one;
+the remaining budget is distributed in proportion
+to the active need scores, with largest-remainder
+rounding. The probability exponent is 1.0. Vector
+and keyword search provide anchors before graph
+expansion; the budget does not imply one provider
+request per edge.
+A traversal request contains query, currently se-
+lected evidence, and proposed candidates. Each
+candidate includes its memory fields, graph type,
+relation properties, and source/target identifiers
+so that direction is explicit. For illustration, ev-
+idence can contain m1 and the candidate can be
+m2, reached through a causal edge from m1 to m2.
+This is a schematic traversal state, not a claim that
+this tiny example necessarily requires expansion in
+an actual run.
+Candidate relevancerelevance(Noul).
+Instruction:Does candidates[0].content
+contain a fact needed to answerquery?
+true:Direct answer evidence or a necessary inter-
+mediate fact.
+false:Only topic overlap or unrelated content.
+Additional evidencenew_information(Noul).
+Instruction:Does candidates[0].content
+add an answer-relevant detail absent from
+evidence?
+true:A distinct relevant detail or missing reason-
+ing link.
+false:Only duplicated evidence or irrelevant new
+details.
+Two further Nouls assess
+relation_usefulness and
+supports_current_evidence. The imple-
+mentation combines these four scores with
+query-to-memory cosine similarity, the need
+score of the traversed graph, and the stored
+edge probability. A recency adjustment uses
+recency_importance. Candidates are ranked
+with this combined score and the beam width
+is 10; a high relevance score alone is not an
+unconditional admission to the retrieved evidence.
+B.5 Evidence-based stopping
+The stopping request contains query, the cur-
+rently selected top-k evidence, and retrieval
+depth. It evaluates evidence_sufficient,
+continue_useful, missing_evidence, and
+contradiction. The following templates dis-
+tinguish answer support from the prospective
+usefulness of another retrieval round.
+Answer sufficiency evidence_sufficient
+(Noul).
+Instruction:Does evidence contain support for
+every factual part of an answer toquery?
+true:A grounded answer can be given from these
+memories without inventing missing facts.
+false:Any required fact or reasoning link is un-
+supported; related topics alone are insufficient.
+Value of continued retrieval continue_useful
+(Noul).
+Instruction:Given query and evidence, is an-
+other retrieval round likely to fill a specific gap or
+resolve a conflict?
+true:An identifiable missing fact or conflict
+could benefit from more memory retrieval.
+false:No identifiable retrieval need remains or
+more memories are unlikely to help.
+
+For temporal queries, evidence and candi-
+date objects also include timestamp_role and
+temporal_references. These fields identify the
+timestamp as observation time and attach grounded
+expressions with their precision. Thus, sufficiency
+is judged with the same temporal grounding used
+to present the selected evidence to the answerer,
+rather than by treating every conversation date as
+an event date.
+Evidence-based stopping requires
+evidence_sufficient to be at least 0.95
+and both missing_evidence and contradiction
+to be below 0.15. Retrieval can also terminate
+when continue_useful is below 0.15. Indepen-
+dent limits bound depth (8), visited nodes (60),
+examined edges (2400), Jev attempts (16), and
+the retrieval time budget (15 seconds). These
+limits can terminate retrieval even if evidence is
+incomplete; the time budget is checked between
+operations and is not a strict preemption guarantee
+for local computation.
+Jev controls evidence selection but does not gen-
+erate the final free-form answer. The selected mem-
+ories are passed to a separate System-Two language
+model. This separation makes the prompt exam-
+ples above memory-control decisions, rather than
+answer-generation or evaluator prompts. Gold an-
+swers and benchmark evidence annotations are ex-
+cluded from these Jev states.

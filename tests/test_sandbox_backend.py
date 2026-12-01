@@ -1,0 +1,138 @@
+from pathlib import Path
+
+from deepagents.backends.protocol import ExecuteResponse
+
+from cdex.sandbox_backend import ProjectDockerBackend
+
+
+class FakeDocker:
+    id = "fake-docker"
+
+    def __init__(self):
+        self.commands = []
+        self.closed = False
+
+    def execute(self, command, *, timeout=None):
+        self.commands.append((command, timeout))
+        return ExecuteResponse(output="ok", exit_code=0, truncated=False)
+
+    def close(self):
+        self.closed = True
+
+
+def test_only_command_files_are_staged_before_execute(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    sandbox = project / "cdex" / "sandbox"
+    project.mkdir()
+    monkeypatch.setattr("cdex.sandbox_backend.SANDBOX_ROOT", sandbox)
+    docker = FakeDocker()
+    backend = ProjectDockerBackend(project, docker=docker)
+
+    backend.write("/app.py", "print('hello')")
+
+    assert (project / "app.py").read_text(encoding="utf-8") == "print('hello')"
+    assert not (sandbox / "app.py").exists()
+
+    response = backend.execute("python app.py", timeout=5)
+
+    assert response.exit_code == 0
+    assert (sandbox / "app.py").read_text(encoding="utf-8") == "print('hello')"
+    assert docker.commands == [("python app.py", 5)]
+
+
+def test_unmentioned_project_files_and_directories_are_not_staged(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    sandbox = project / "cdex" / "sandbox"
+    sandbox.mkdir(parents=True)
+    monkeypatch.setattr("cdex.sandbox_backend.SANDBOX_ROOT", sandbox)
+    (project / ".env").write_text("SECRET=value", encoding="utf-8")
+    (project / "private.pem").write_text("secret", encoding="utf-8")
+    (project / "main.py").write_text("print(1)", encoding="utf-8")
+    (sandbox / "old.txt").write_text("old", encoding="utf-8")
+    (project / "tests").mkdir()
+    (project / "tests" / "test_main.py").write_text("pass", encoding="utf-8")
+    backend = ProjectDockerBackend(project, docker=FakeDocker())
+
+    staged = backend.stage_command_files("python main.py --config .env tests")
+
+    assert staged == ("main.py",)
+    assert (sandbox / "main.py").exists()
+    assert not (sandbox / ".env").exists()
+    assert not (sandbox / "private.pem").exists()
+    assert not (sandbox / "old.txt").exists()
+    assert not (sandbox / "tests").exists()
+
+
+def test_file_tools_reject_container_shared_paths(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    sandbox = project / "cdex" / "sandbox"
+    project.mkdir()
+    monkeypatch.setattr("cdex.sandbox_backend.SANDBOX_ROOT", sandbox)
+    backend = ProjectDockerBackend(project, docker=FakeDocker())
+
+    response = backend.write("/shared/output.txt", "bad")
+
+    assert response.error is not None
+    assert not (project / "shared").exists()
+
+
+def test_inline_python_import_stages_only_imported_project_module(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    sandbox = project / "cdex" / "sandbox"
+    project.mkdir()
+    monkeypatch.setattr("cdex.sandbox_backend.SANDBOX_ROOT", sandbox)
+    (project / "quicksort.py").write_text("VALUE = 1", encoding="utf-8")
+    (project / "unrelated.py").write_text("SECRET = 2", encoding="utf-8")
+    backend = ProjectDockerBackend(project, docker=FakeDocker())
+
+    staged = backend.stage_command_files(
+        "python -c \"import quicksort; print(quicksort.VALUE)\""
+    )
+
+    assert staged == ("quicksort.py",)
+    assert (sandbox / "quicksort.py").exists()
+    assert not (sandbox / "unrelated.py").exists()
+
+
+def test_execute_normalizes_shared_absolute_file_path(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    sandbox = project / "cdex" / "sandbox"
+    project.mkdir()
+    monkeypatch.setattr("cdex.sandbox_backend.SANDBOX_ROOT", sandbox)
+    (project / "quicksort.py").write_text("print('ok')", encoding="utf-8")
+    docker = FakeDocker()
+    backend = ProjectDockerBackend(project, docker=docker)
+
+    backend.execute("python /shared/./quicksort.py")
+
+    assert (sandbox / "quicksort.py").read_text(encoding="utf-8") == "print('ok')"
+    assert docker.commands == [("python quicksort.py", None)]
+
+
+def test_execute_rejects_workspace_container_path(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    sandbox = project / "cdex" / "sandbox"
+    project.mkdir()
+    monkeypatch.setattr("cdex.sandbox_backend.SANDBOX_ROOT", sandbox)
+    backend = ProjectDockerBackend(project, docker=FakeDocker())
+
+    try:
+        backend.execute("cd /workspace")
+    except ValueError as error:
+        assert "不存在 /workspace" in str(error)
+    else:
+        raise AssertionError("/workspace 应被拒绝")
+
+
+def test_execute_preserves_shell_operators_while_normalizing_shared_path(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    sandbox = project / "cdex" / "sandbox"
+    project.mkdir()
+    monkeypatch.setattr("cdex.sandbox_backend.SANDBOX_ROOT", sandbox)
+    (project / "app.py").write_text("print('ok')", encoding="utf-8")
+    docker = FakeDocker()
+    backend = ProjectDockerBackend(project, docker=docker)
+
+    backend.execute("python /shared/app.py && echo done")
+
+    assert docker.commands == [("python app.py && echo done", None)]
