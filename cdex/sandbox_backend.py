@@ -21,7 +21,9 @@ from deepagents.backends.protocol import (
     SandboxBackendProtocol,
     WriteResult,
 )
-from deepagents_docker import DockerSandbox
+from deepagents_docker import DockerError, DockerSandbox
+
+from cdex.wsl_sandbox import WslSandbox, WslSandboxError
 
 
 SANDBOX_ROOT = Path(__file__).resolve().parent / "sandbox"
@@ -101,15 +103,30 @@ class ProjectDockerBackend(FilesystemBackend, SandboxBackendProtocol):
         self.sandbox_root = SANDBOX_ROOT
         self.sandbox_root.mkdir(parents=True, exist_ok=True)
         super().__init__(root_dir=self.project_root, virtual_mode=True)
-        self._docker = docker or DockerSandbox(
-            shared_dir=self.sandbox_root,
-            allow_outbound_traffic=False,
-            timeout=120,
-            max_output_bytes=100_000,
-            memory="512m",
-            cpus=1.0,
-            pids_limit=128,
-        )
+        if docker is not None:
+            self._docker = docker
+        else:
+            try:
+                self._docker = DockerSandbox(
+                    shared_dir=self.sandbox_root,
+                    allow_outbound_traffic=False,
+                    timeout=120,
+                    max_output_bytes=100_000,
+                    memory="512m",
+                    cpus=1.0,
+                    pids_limit=128,
+                )
+            except DockerError as docker_error:
+                try:
+                    self._docker = WslSandbox(
+                        shared_dir=self.sandbox_root,
+                        timeout=120,
+                        max_output_bytes=100_000,
+                    )
+                except WslSandboxError as wsl_error:
+                    raise WslSandboxError(
+                        f"Docker 不可用（{docker_error}），WSL2 兜底也不可用（{wsl_error}）"
+                    ) from wsl_error
 
     @property
     def id(self) -> str:

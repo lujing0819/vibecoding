@@ -266,7 +266,7 @@ def test_engine_closes_docker_sandbox():
     assert sandbox.closed is True
 
 
-def test_engine_does_not_fallback_when_docker_is_unavailable(monkeypatch, tmp_path):
+def test_engine_reports_when_docker_and_wsl_are_unavailable(monkeypatch, tmp_path):
     captured = {}
 
     def unavailable_sandbox(**kwargs):
@@ -274,6 +274,13 @@ def test_engine_does_not_fallback_when_docker_is_unavailable(monkeypatch, tmp_pa
         raise DockerError("daemon unavailable")
 
     monkeypatch.setattr("cdex.sandbox_backend.DockerSandbox", unavailable_sandbox)
+
+    def unavailable_wsl(**kwargs):
+        from cdex.wsl_sandbox import WslSandboxError
+
+        raise WslSandboxError("WSL2 unavailable")
+
+    monkeypatch.setattr("cdex.sandbox_backend.WslSandbox", unavailable_wsl)
     config = AgentConfig(
         model=ModelConfig(
             model_name="test-model",
@@ -283,7 +290,7 @@ def test_engine_does_not_fallback_when_docker_is_unavailable(monkeypatch, tmp_pa
         project_root=tmp_path,
     )
 
-    with pytest.raises(ConfigurationError, match="Docker .*daemon unavailable"):
+    with pytest.raises(ConfigurationError, match="Docker .*daemon unavailable.*WSL2 unavailable"):
         create_agent_engine(config=config)
 
     assert captured["shared_dir"].name == "sandbox"
@@ -323,7 +330,7 @@ def test_review_engine_uses_separate_read_only_graph_without_memory(tmp_path, mo
 def test_main_agent_loads_system_and_user_skills_but_review_does_not(tmp_path, monkeypatch):
     system_root = tmp_path / "system-skills"
     rsi_root = tmp_path / "home" / ".cdex" / "rsi_skills"
-    user_root = tmp_path / "home" / ".cdxe" / "skills"
+    user_root = tmp_path / "home" / ".cdex" / "skills"
     system_skill = system_root / "system-example" / "SKILL.md"
     user_skill = user_root / "user-example" / "SKILL.md"
     rsi_skill = rsi_root / "rsi-example" / "SKILL.md"
@@ -364,12 +371,12 @@ def test_main_agent_loads_system_and_user_skills_but_review_does_not(tmp_path, m
         backend = captured[0]["backend"]
         assert isinstance(backend, CompositeBackend)
         assert captured[0]["skills"] == [
-            "/__cdex_system_skills/", "/__cdex_rsi_skills/", "/__cdxe_user_skills/",
+            "/__cdex_system_skills/", "/__cdex_rsi_skills/", "/__cdex_user_skills/",
         ]
         assert "System instructions" in backend.read("/__cdex_system_skills/system-example/SKILL.md").file_data["content"]
-        assert "User instructions" in backend.read("/__cdxe_user_skills/user-example/SKILL.md").file_data["content"]
+        assert "User instructions" in backend.read("/__cdex_user_skills/user-example/SKILL.md").file_data["content"]
         assert "RSI instructions" in backend.read("/__cdex_rsi_skills/rsi-example/SKILL.md").file_data["content"]
-        assert backend.write("/__cdxe_user_skills/new.txt", "blocked").error
+        assert backend.write("/__cdex_user_skills/new.txt", "blocked").error
         assert not (user_root / "new.txt").exists()
         assert captured[1]["skills"] is None
         assert isinstance(captured[1]["backend"], ReviewFilesystemBackend)

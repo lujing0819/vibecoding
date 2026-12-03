@@ -632,7 +632,7 @@ def _web_progress_message(event: dict[str, Any]) -> str:
     event_type = event.get("type")
     tool = event.get("tool", "unknown")
     if event_type == "initializing":
-        return "正在初始化工作区和 Docker 沙箱"
+        return "正在初始化工作区和执行沙箱"
     if event_type == "tool_start":
         return f"正在执行工具 {tool}"
     if event_type == "tool_end":

@@ -260,13 +260,13 @@ def create_local_execute_tool(project_root: str | Path) -> BaseTool:
 
         本工具不创建或修改代码；用户要求创建、修改、修复代码时仍应调用
         ``code_tool``。明确包含重定向、删除、写配置或其他副作用的运行命令也应直接调用
-        ``code_tool``，由 Docker 沙箱执行。
+        ``code_tool``，由隔离沙箱执行。
 
         返回 ``status=ok`` 表示本地执行完成；``failed`` 表示进程退出码非零；
         ``timeout`` 表示执行超时。返回 ``status=denied`` 且
         ``reason=sandbox_required`` 时，不得重试或改写命令绕过检查。必须读取
         ``detail.command`` 和 ``detail.required_files``，确认所需文件已经存在于 workspace
-        后调用 ``code_tool(command=detail.command)``，由其使用 Docker 沙箱执行。
+        后调用 ``code_tool(command=detail.command)``，由其使用隔离沙箱执行。
         """
         return executor.execute(command, timeout)
 
@@ -292,6 +292,6 @@ def _sandbox_instruction() -> str:
     """说明如何把被拒绝的本地执行请求转交给纯 code_tool。"""
     return (
         "确认 required_files 已存在于 workspace，然后调用 "
-        "code_tool(command=command) 在 Docker 沙箱执行。"
+        "code_tool(command=command) 在隔离沙箱执行。"
         "禁止再次调用 local_execute 或修改命令绕过检查。"
     )

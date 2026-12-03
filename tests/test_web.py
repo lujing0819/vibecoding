@@ -715,7 +715,7 @@ def test_web_chat_stream_emits_progress_and_explicit_done(tmp_path, monkeypatch)
             "trigger_tokens": 10000,
         },
     }
-    assert events[1]["message"] == "正在初始化工作区和 Docker 沙箱"
+    assert events[1]["message"] == "正在初始化工作区和执行沙箱"
     assert events[2]["message"] == "正在执行工具 write_file"
     assert events[3]["message"] == "工具 write_file 执行完成"
 

@@ -45,6 +45,7 @@ from cdex.paths import MEMORY_PROMPT_PATH, RSI_SKILLS_ROOT, SYSTEM_SKILLS_ROOT, 
 from cdex.prompts import PromptLoader
 from cdex.prompts.loader import WORKSPACE_PROMPT_BOUNDARY, WORKSPACE_PROMPT_END_BOUNDARY
 from cdex.sandbox_backend import ProjectDockerBackend, ReviewFilesystemBackend
+from cdex.wsl_sandbox import WslSandboxError
 # build_agent_tools 是 cdex/tools 的唯一装配入口，返回主 Agent 的完整工具列表。
 from cdex.tools import build_agent_tools
 # Embedder 是语义检索所需批量向量化函数的类型别名。
@@ -326,11 +327,11 @@ def create_agent_engine(
     else:
         try:
             backend = ProjectDockerBackend(project_root=settings.project_root)
-        except DockerError as error:
-            raise ConfigurationError(f"Docker 沙箱启动失败: {error}") from error
+        except (DockerError, WslSandboxError) as error:
+            raise ConfigurationError(f"沙箱启动失败: {error}") from error
         USER_SKILLS_ROOT.mkdir(parents=True, exist_ok=True)
         RSI_SKILLS_ROOT.mkdir(parents=True, exist_ok=True)
-        skill_sources = ["/__cdex_system_skills/", "/__cdex_rsi_skills/", "/__cdxe_user_skills/"]
+        skill_sources = ["/__cdex_system_skills/", "/__cdex_rsi_skills/", "/__cdex_user_skills/"]
         agent_backend = CompositeBackend(default=backend, routes={
             skill_sources[0]: ReviewFilesystemBackend(SYSTEM_SKILLS_ROOT),
             skill_sources[1]: ReviewFilesystemBackend(RSI_SKILLS_ROOT),

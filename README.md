@@ -4,7 +4,16 @@
 
 ## 启动
 
-Agent 的文件工具直接读写 `project_root`，代码会正常落盘到项目目录。Docker 的宿主目录硬编码为本机 `cdex/sandbox`，并挂载到容器 `/shared`。每次执行前系统会清空该目录，只复制执行命令中明确点名的现有单个文件；不会复制目录、项目快照或任何未在命令中出现的文件。程序运行产生的文件也只保留在 `cdex/sandbox`。容器默认禁用外网，并限制为 1 CPU、512 MB 内存和 128 个进程。Docker 不可用时不会回退到宿主机执行，Agent 退出时自动销毁容器。
+Agent 的文件工具直接读写 `project_root`，代码会正常落盘到项目目录。沙箱暂存目录硬编码为本机 `cdex/sandbox`，并在隔离环境内映射为 `/shared`。每次执行前系统会清空该目录，只复制执行命令中明确点名的现有单个文件；不会复制目录、项目快照或任何未在命令中出现的文件。程序运行产生的文件也只保留在 `cdex/sandbox`。系统优先使用 Docker；Docker 未安装或守护进程未启动时，自动回退到 WSL2 + `bubblewrap`，不会回退到 Windows 宿主机直接执行。两种沙箱都默认禁用外网，并限制内存和进程数。
+
+WSL2 兜底要求默认发行版使用 WSL2，并安装 `bubblewrap`：
+
+```powershell
+wsl -u root -- apt-get update
+wsl -u root -- apt-get install -y bubblewrap
+```
+
+如需指定非默认发行版，可设置环境变量 `CDEX_WSL_DISTRO`。
 
 ```powershell
 python -m pip install -e . -i https://mirrors.aliyun.com/pypi/simple/
@@ -75,9 +84,9 @@ print(answer)
 Agent 默认还会在最后加载 `~/.cdex/memory/memory_prompt.md`，用于按主题路由长期记忆；
 传入 `memory_prompt_path=None` 可以显式关闭该加载行为。
 
-Agent 技能分别放在包内 `cdex/skills/` 和用户目录 `~/.cdxe/skills/`。
+Agent 技能分别放在包内 `cdex/skills/` 和用户目录 `~/.cdex/skills/`。
 每个技能使用独立子目录和 `SKILL.md`，文件顶部需要包含与目录名一致的 `name`
-及 `description` 的 YAML frontmatter，例如 `~/.cdxe/skills/example/SKILL.md`。
+及 `description` 的 YAML frontmatter，例如 `~/.cdex/skills/example/SKILL.md`。
 启动 Agent 时按系统技能、用户技能的顺序发现；同名时用户技能优先。
 技能文件通过只读虚拟路径供 Agent 按需读取，review Agent 不加载技能。
 

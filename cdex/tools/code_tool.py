@@ -1,4 +1,4 @@
-"""提供无 LLM、无 Agent、无文件写入的 Docker 沙箱命令执行工具。"""
+"""提供无 LLM、无 Agent、无文件写入的隔离沙箱命令执行工具。"""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from cdex.tools.contracts import result
 
 
 class CodeToolInput(BaseModel):
-    """定义 Docker 沙箱执行命令的结构化输入。"""
+    """定义隔离沙箱执行命令的结构化输入。"""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -23,11 +23,11 @@ class CodeToolInput(BaseModel):
 
 
 def create_code_tool(backend: Any) -> BaseTool:
-    """创建绑定指定 Docker backend 的纯命令执行工具。"""
+    """创建绑定指定沙箱 backend 的纯命令执行工具。"""
 
     @tool("code_tool", args_schema=CodeToolInput)
     def code_tool(command: str, timeout: int = 120) -> dict[str, Any]:
-        """在 Docker 沙箱运行 workspace 中已经落盘的代码。
+        """在隔离沙箱运行 workspace 中已经落盘的代码。
 
         本工具是纯执行器：没有 LLM、Agent、自主循环和文件写入能力，不生成、创建、
         修改、覆盖或删除任何 workspace 文件。需要创建或修改代码时，主 Agent应先使用
@@ -39,7 +39,7 @@ def create_code_tool(backend: Any) -> BaseTool:
         网络或子进程等副作用，或者 ``local_execute`` 返回 ``sandbox_required`` 时，才调用
         本工具。
 
-        ``command`` 必须明确点名 workspace 中已存在的必要文件。Docker backend 只暂存
+        ``command`` 必须明确点名 workspace 中已存在的必要文件。沙箱 backend 只暂存
         命令点名的项目文件，不传入整个目录、长期记忆、凭据或无关内容。返回
         ``status=ok`` 表示沙箱命令退出码为零；``failed`` 表示执行或命令失败，输出位于
         ``detail.output``。工具成功后主 Agent应基于执行结果回答，不要重复调用。

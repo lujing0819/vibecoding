@@ -3,6 +3,7 @@ from pathlib import Path
 from deepagents.backends.protocol import ExecuteResponse
 
 from cdex.sandbox_backend import ProjectDockerBackend, ReviewFilesystemBackend
+from deepagents_docker import DockerError
 
 
 def test_review_backend_can_read_but_cannot_change_workspace(tmp_path):
@@ -41,6 +42,26 @@ class FakeDocker:
 
     def close(self):
         self.closed = True
+
+
+def test_falls_back_to_wsl_when_docker_is_unavailable(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    sandbox = project / "cdex" / "sandbox"
+    project.mkdir()
+    fallback = FakeDocker()
+
+    def unavailable_docker(**kwargs):
+        raise DockerError("daemon unavailable")
+
+    monkeypatch.setattr("cdex.sandbox_backend.SANDBOX_ROOT", sandbox)
+    monkeypatch.setattr("cdex.sandbox_backend.DockerSandbox", unavailable_docker)
+    monkeypatch.setattr("cdex.sandbox_backend.WslSandbox", lambda **kwargs: fallback)
+
+    backend = ProjectDockerBackend(project)
+    backend.execute("echo ok")
+
+    assert backend.id == "fake-docker"
+    assert fallback.commands == [("echo ok", None)]
 
 
 def test_only_command_files_are_staged_before_execute(tmp_path, monkeypatch):
