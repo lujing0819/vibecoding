@@ -7,7 +7,7 @@
 Agent 的文件工具直接读写 `project_root`，代码会正常落盘到项目目录。Docker 的宿主目录硬编码为本机 `cdex/sandbox`，并挂载到容器 `/shared`。每次执行前系统会清空该目录，只复制执行命令中明确点名的现有单个文件；不会复制目录、项目快照或任何未在命令中出现的文件。程序运行产生的文件也只保留在 `cdex/sandbox`。容器默认禁用外网，并限制为 1 CPU、512 MB 内存和 128 个进程。Docker 不可用时不会回退到宿主机执行，Agent 退出时自动销毁容器。
 
 ```powershell
-python -m pip install -e .
+python -m pip install -e . -i https://mirrors.aliyun.com/pypi/simple/
 cdex --project .
 ```
 
@@ -41,7 +41,21 @@ cdex --project . "分析这个项目并告诉我入口在哪里"
 cdex --web
 ```
 
+定时任务交互循环：
+
+```powershell
+python -m cdex.loop --project .
+```
+
+其他 Python 代码可调用 `start_loop(project_root)` 初始化，再调用一次 `run_loop(question)`。定时任务会让该调用持续运行，并按间隔执行，按 `Ctrl+C` 停止；普通问题处理后直接返回。未显式初始化时，`run_loop(question)` 默认使用当前目录。
+
+程序只读取一次输入。输入“每 1 分钟检查一次项目状态”等明确的重复间隔，程序会用主模型提取间隔和任务，首次执行在一个间隔后，随后每次完成后再等待同样的间隔，按 `Ctrl+C` 停止。普通问题直接交给 Engine，回答后程序退出。
+
 浏览器打开 `http://127.0.0.1:8765`，点击“选择文件夹”，在服务所在电脑的原生目录选择框中选定 workspace 后即可对话。每个 workspace 使用独立会话，Agent 文件工具的所有写入均以该 workspace 为项目根目录落盘。服务默认只监听本机；如需局域网访问可显式传入 `--host 0.0.0.0 --port 8765`（目录选择框仍显示在运行服务的电脑上）。
+
+网页输入会自动判断意图：例如“每分钟检查一次项目状态”会启动定时任务，结果显示在独立窗口；输入“停止定时任务”会停止当前 workspace 的循环。其他输入走普通 Agent 会话。定时任务每次执行使用新会话，不累积历史，运行期间仍可发送普通消息。
+
+前端会用 LLM 将输入判断为目标模式、定时模式或普通模式，并显示当前判断。分类和审核结果使用 LangChain 的 Pydantic 结构化输出。输入“反复修复测试直到全部通过”等明确的持续目标，会启动目标模式。每轮主 Agent 输出由独立的只读审核 Agent 验证；审核 Agent 使用同一工作区的文件读取能力，但每轮新建 Engine，不继承主 Agent 或上轮审核的上下文，也不记录对话或生成长期记忆。未通过的反馈会交给下一轮，验证通过或达到执行次数上限后自动结束。目标模式默认最多执行 5 次，可在工作区配置中设置 `"goal": {"max_attempts": 10}` 调整；新目标启动时读取配置。目标模式的主 Agent 与普通 Agent 共用工作区会话、上下文和记忆，后台任务窗口会显示当前尝试次数，并在目标完成、达到上限或出错时显示明确的结束状态。输入“停止后台任务”可以停止目标模式和定时循环；正在执行的那一轮可能完成后才退出。
 
 代码集成：
 
@@ -60,6 +74,23 @@ print(answer)
 用户上传提示词。所有 Markdown 都按纯文本处理，不解析 YAML front matter。
 Agent 默认还会在最后加载 `~/.cdex/memory/memory_prompt.md`，用于按主题路由长期记忆；
 传入 `memory_prompt_path=None` 可以显式关闭该加载行为。
+
+Agent 技能分别放在包内 `cdex/skills/` 和用户目录 `~/.cdxe/skills/`。
+每个技能使用独立子目录和 `SKILL.md`，文件顶部需要包含与目录名一致的 `name`
+及 `description` 的 YAML frontmatter，例如 `~/.cdxe/skills/example/SKILL.md`。
+启动 Agent 时按系统技能、用户技能的顺序发现；同名时用户技能优先。
+技能文件通过只读虚拟路径供 Agent 按需读取，review Agent 不加载技能。
+
+普通 Agent 每轮任务完成后，将输入、回答和模型/工具消息异步写入
+`~/.cdex/trace/` 的独立 JSON 文件。目标模式汇总所有尝试与审核事件，
+在整个目标结束后只写入一份 trace；定时任务不写入 trace。
+
+运行 `cdex-create-skill` 会直接读取 `~/.cdex/trace/`，并将技能写入
+`~/.cdex/rsi_skills/<name>/SKILL.md`；主函数不接受路径或预览参数。
+生成器只向模型提供脱敏后的任务摘要、工具名称及参数名、调用顺序和成败状态，
+不提供搜索结果或读取的文档内容。已处理 trace 的哈希记录在输出目录的
+`.create_skiil_state.json`，重复运行会跳过；现有技能不会被覆盖。
+主 Agent 会读取系统、生成、用户三个技能目录，review Agent 不加载技能。
 
 如果需要启用语义检索，可注入批量 embedding 函数：
 

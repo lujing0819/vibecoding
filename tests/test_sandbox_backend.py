@@ -2,7 +2,30 @@ from pathlib import Path
 
 from deepagents.backends.protocol import ExecuteResponse
 
-from cdex.sandbox_backend import ProjectDockerBackend
+from cdex.sandbox_backend import ProjectDockerBackend, ReviewFilesystemBackend
+
+
+def test_review_backend_can_read_but_cannot_change_workspace(tmp_path):
+    document = tmp_path / "邮件规范.txt"
+    document.write_text("邮件需要主题", encoding="utf-8")
+    backend = ReviewFilesystemBackend(tmp_path)
+
+    assert backend.read("/邮件规范.txt").file_data["content"] == "邮件需要主题"
+    assert backend.write("/邮件规范.txt", "changed").error
+    assert backend.edit("/邮件规范.txt", "主题", "正文").error
+    assert backend.delete("/邮件规范.txt").error
+    assert document.read_text(encoding="utf-8") == "邮件需要主题"
+
+
+def test_review_backend_resolves_shared_paths_to_workspace(tmp_path):
+    document = tmp_path / "邮件规范.txt"
+    document.write_text("邮件需要主题", encoding="utf-8")
+    backend = ReviewFilesystemBackend(tmp_path)
+
+    assert backend.read("/shared/邮件规范.txt").file_data["content"] == "邮件需要主题"
+    assert backend.read("/shared/./邮件规范.txt").file_data["content"] == "邮件需要主题"
+    assert backend.read("/shared/missing.txt").error == "File '/missing.txt' not found"
+    assert not (tmp_path / "shared").exists()
 
 
 class FakeDocker:

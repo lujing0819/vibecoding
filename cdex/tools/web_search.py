@@ -56,7 +56,17 @@ class DeepSeekSearchClient:
             )
         except (TimeoutError, socket.timeout):
             return result(status="timeout", reason="deepseek_search_timeout")
-        except (HTTPError, URLError, OSError, ValueError) as error:
+        except HTTPError as error:
+            return result(
+                status="unavailable",
+                reason=(
+                    "deepseek_search_auth_failed"
+                    if error.code in (401, 403)
+                    else "deepseek_search_unavailable"
+                ),
+                detail={"http_status": error.code},
+            )
+        except (URLError, OSError, ValueError) as error:
             return result(
                 status="unavailable",
                 reason="deepseek_search_unavailable",

@@ -131,6 +131,25 @@ def test_load_config_reads_task_settings(tmp_path):
     assert config.task.retry_limit == 5
 
 
+def test_goal_attempt_limit_defaults_and_accepts_workspace_override(tmp_path):
+    env_path = tmp_path / ".env"
+    write_env(env_path, "MODEL=test\nBAILIAN_API_KEY=key\nBAILIAN_BASE_URL=https://example.test/v1\n")
+    assert load_config(tmp_path, env_path=env_path).goal.max_attempts == 5
+    (tmp_path / ".codex.json").write_text('{"goal":{"max_attempts":2}}', encoding="utf-8")
+    assert load_config(tmp_path, env_path=env_path).goal.max_attempts == 2
+
+
+@pytest.mark.parametrize("value", [0, -1, 1.5, "5", True])
+def test_goal_attempt_limit_rejects_invalid_values(tmp_path, value):
+    import json
+
+    env_path = tmp_path / ".env"
+    write_env(env_path, "MODEL=test\nBAILIAN_API_KEY=key\nBAILIAN_BASE_URL=https://example.test/v1\n")
+    (tmp_path / ".codex.json").write_text(json.dumps({"goal": {"max_attempts": value}}), encoding="utf-8")
+    with pytest.raises(ConfigurationError, match="goal.max_attempts"):
+        load_config(tmp_path, env_path=env_path)
+
+
 def test_load_config_reads_file_thresholds_from_project_override(tmp_path):
     (tmp_path / ".codex.json").write_text(
         '{"file_read":{"direct_max_tokens":100,"medium_max_tokens":500}}',

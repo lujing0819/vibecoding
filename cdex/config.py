@@ -84,6 +84,11 @@ class TaskConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class GoalConfig:
+    max_attempts: int = 5
+
+
+@dataclass(frozen=True, slots=True)
 class FileReadConfig:
     """保存 FileReadConfig 对应的不可变配置。"""
     direct_max_tokens: int = 3000
@@ -111,6 +116,7 @@ class AgentConfig:
     search: SearchConfig = field(default_factory=SearchConfig)
     mcp: MCPConfig = field(default_factory=MCPConfig)
     task: TaskConfig = field(default_factory=TaskConfig)
+    goal: GoalConfig = field(default_factory=GoalConfig)
     file_read: FileReadConfig = field(default_factory=FileReadConfig)
     context_compression: ContextCompressionConfig = field(
         default_factory=ContextCompressionConfig
@@ -184,6 +190,7 @@ def load_config(
         ),
         mcp=_parse_mcp_config(mcp_data, root, mcp_env, mcp_warnings),
         task=_parse_task_config(merged.get("task", {})),
+        goal=_parse_goal_config(merged.get("goal", {})),
         file_read=_parse_file_read_config(merged.get("file_read", {})),
         context_compression=_parse_context_compression_config(
             merged.get("context_compression", {})
@@ -235,6 +242,15 @@ def _parse_task_config(value: Any) -> TaskConfig:
         raise ConfigurationError("task 保留天数不能为负，最大会话数必须大于零")
     if config.undo_stack_size < 1 or config.retry_limit < 1:
         raise ConfigurationError("task 撤销栈和重试上限必须大于零")
+    return config
+
+
+def _parse_goal_config(value: Any) -> GoalConfig:
+    if not isinstance(value, dict):
+        raise ConfigurationError("goal 配置必须是 JSON 对象")
+    config = GoalConfig(**value)
+    if type(config.max_attempts) is not int or config.max_attempts < 1:
+        raise ConfigurationError("goal.max_attempts 必须是大于零的整数")
     return config
 
 

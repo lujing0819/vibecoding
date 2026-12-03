@@ -5,20 +5,25 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import re
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
+
+from langchain_openai import ChatOpenAI
+from pydantic import BaseModel, Field
 
 from cdex.memory.environment import load_memory_env
 from cdex.paths import MEMORY_ROOT
 
-try:
-    from openai import OpenAI
-except ImportError as exc:
-    raise SystemExit("请先安装依赖：pip install openai") from exc
-
-
 DEFAULT_OUTPUT = MEMORY_ROOT / "test_dialogues.jsonl"
+
+
+class DialoguePair(BaseModel):
+    user: str
+    assistant: str
+
+
+class DialogueBatch(BaseModel):
+    dialogues: list[DialoguePair] = Field(description="生成的对话列表")
 
 
 def load_env() -> None:
@@ -33,23 +38,13 @@ def today_start_millis() -> int:
     return int(start.timestamp() * 1000)
 
 
-def parse_model_output(content: str) -> list[dict]:
-    """解析输入并返回结构化结果。"""
-    fenced = re.search(r"```(?:json)?\s*(.*?)\s*```", content, re.DOTALL | re.IGNORECASE)
-    if fenced:
-        content = fenced.group(1)
-    parsed = json.loads(content.strip())
-    if not isinstance(parsed, list):
-        raise ValueError("模型输出必须是 JSON 数组")
-    return parsed
-
-
-def build_records(count: int, seed: int, client: OpenAI, model: str) -> list[dict]:
+def build_records(count: int, seed: int, client: ChatOpenAI, model: str) -> list[dict]:
     """构建并返回目标结构。"""
     if count < 1:
         raise ValueError("count 必须大于 0")
     start = today_start_millis()
     records = []
+    generator = client.with_structured_output(DialogueBatch)
     batch_size = 20
     while len(records) < count:
         requested_records = min(batch_size, count - len(records))
@@ -60,18 +55,12 @@ def build_records(count: int, seed: int, client: OpenAI, model: str) -> list[dic
 3. assistant 必须自然确认或落实该信息，不能只说“好的”；
 4. 内容覆盖编程、文档、项目协作、数据处理、隐私和工作习惯，避免重复；
 5. 不要生成临时任务、随机 ID、密码、令牌、真实个人敏感信息或寒暄；
-6. 只输出 JSON 数组，不要 Markdown 代码围栏或解释文字。
-示例格式：[{{"user":"用户偏好使用中文回答","assistant":"后续默认使用简体中文回答。"}}]"""
-        response = client.chat.completions.create(
-            model=model,
-            messages=[{"role": "user", "content": prompt}],
-            temperature=0.8,
-        )
-        generated = parse_model_output(response.choices[0].message.content or "[]")
+6. 按指定的结构化字段返回 dialogues。"""
+        generated = generator.invoke(prompt).dialogues
         for item in generated[:requested_pairs]:
-            if not isinstance(item, dict) or not item.get("user") or not item.get("assistant"):
+            if not item.user or not item.assistant:
                 continue
-            for role, text in (("user", item["user"]), ("assistant", item["assistant"])):
+            for role, text in (("user", item.user), ("assistant", item.assistant)):
                 timestamp = start + len(records) * 60_000
                 records.append({
                     "role": role,
@@ -99,7 +88,7 @@ def main() -> None:
     model = os.environ.get("MODEL")
     if not api_key or not model:
         raise SystemExit(".env 中必须配置 BAILIAN_API_KEY（或 OPENAI_API_KEY）和 MODEL")
-    client = OpenAI(api_key=api_key, base_url=base_url)
+    client = ChatOpenAI(model=model, api_key=api_key, base_url=base_url, temperature=0.8)
     records = build_records(args.count, args.seed, client, model)
     if len(records) < args.count:
         raise SystemExit(f"模型只生成了 {len(records)} 条，未写入不完整数据。请重试。")

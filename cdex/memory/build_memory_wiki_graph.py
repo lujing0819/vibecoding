@@ -6,17 +6,13 @@ import argparse
 import hashlib
 import json
 import os
-import re
 from pathlib import Path
+
+from langchain_openai import ChatOpenAI
+from pydantic import BaseModel, Field
 
 from cdex.memory.environment import load_memory_env
 from cdex.paths import MEMORY_ROOT, USER_DATA_ROOT
-
-try:
-    from openai import OpenAI
-except ImportError as exc:
-    raise SystemExit("请先安装依赖：pip install openai") from exc
-
 
 ROOT = USER_DATA_ROOT
 PROMPT_PATH = MEMORY_ROOT / "prompts" / "build_memory_wiki_graph.md"
@@ -25,6 +21,22 @@ DEFAULT_OUTPUT_DIR = MEMORY_ROOT / "graph"
 MEMORY_PROMPT_PATH = MEMORY_ROOT / "memory_prompt.md"
 STATE_FILENAME = ".processed_notes.json"
 DEFAULT_BATCH_SIZE = 20
+
+
+class WikiDocument(BaseModel):
+    operation: str
+    path: str = ""
+    markdown: str = ""
+
+
+class WikiResult(BaseModel):
+    operation: str
+    source_count: int = 0
+    wiki_count: int = 0
+    wiki_documents: list[WikiDocument] = Field(default_factory=list)
+    index: WikiDocument | None = None
+    summary: WikiDocument | None = None
+    warnings: list[str] = Field(default_factory=list)
 
 
 def load_env() -> None:
@@ -86,18 +98,6 @@ def write_processed(output_dir: Path, sources: list[dict], processed: dict) -> N
     (output_dir / STATE_FILENAME).write_text(
         json.dumps(processed, ensure_ascii=False, indent=2), encoding="utf-8"
     )
-
-
-def parse_json(content: str) -> dict:
-    """解析输入并返回结构化结果。"""
-    content = content.strip()
-    fenced = re.search(r"```(?:json)?\s*(.*?)\s*```", content, re.DOTALL | re.IGNORECASE)
-    if fenced:
-        content = fenced.group(1).strip()
-    result = json.loads(content)
-    if not isinstance(result, dict):
-        raise ValueError("模型输出必须是 JSON 对象")
-    return result
 
 
 def safe_relative_path(output_dir: Path, relative_path: str) -> Path:
@@ -182,16 +182,11 @@ def main() -> int:
     }
     instruction = (
         f"{prompt}\n\n"
-        "请根据以下输入执行内容提取。只输出提示词规定的 JSON 对象，不要输出解释文字。\n\n"
+        "请根据以下输入执行内容提取，按结构化字段返回结果。\n\n"
         + json.dumps(payload, ensure_ascii=False)
     )
-    client = OpenAI(api_key=api_key, base_url=base_url)
-    response = client.chat.completions.create(
-        model=model,
-        messages=[{"role": "user", "content": instruction}],
-        temperature=0.1,
-    )
-    result = parse_json(response.choices[0].message.content or "{}")
+    extractor = ChatOpenAI(model=model, api_key=api_key, base_url=base_url, temperature=0.1).with_structured_output(WikiResult)
+    result = extractor.invoke(instruction).model_dump(exclude_none=True)
     if result.get("operation") == "error":
         raise SystemExit(json.dumps(result, ensure_ascii=False, indent=2))
     write_result(result, args.output)

@@ -9,13 +9,82 @@ import shutil
 from pathlib import Path
 
 from deepagents.backends import FilesystemBackend
-from deepagents.backends.protocol import EditResult, ExecuteResponse, SandboxBackendProtocol, WriteResult
+from deepagents.backends.protocol import (
+    DeleteResult,
+    EditResult,
+    ExecuteResponse,
+    FileUploadResponse,
+    GlobResult,
+    GrepResult,
+    LsResult,
+    ReadResult,
+    SandboxBackendProtocol,
+    WriteResult,
+)
 from deepagents_docker import DockerSandbox
 
 
 SANDBOX_ROOT = Path(__file__).resolve().parent / "sandbox"
 DENIED_FILE_NAMES = frozenset({".env"})
 DENIED_FILE_SUFFIXES = frozenset({".key", ".pem", ".p12", ".pfx"})
+
+
+class ReviewFilesystemBackend(FilesystemBackend):
+    """Allow the review Agent to inspect workspace files without changing them."""
+
+    def __init__(self, project_root: str | Path) -> None:
+        super().__init__(root_dir=Path(project_root).resolve(), virtual_mode=True)
+
+    @staticmethod
+    def _workspace_path(path: str) -> str:
+        # 容器共享目录本身对应审核文件工具的工作区根目录。
+        if path == "/shared":
+            # 将容器根路径转换为工作区根路径。
+            return "/"
+        # 容器共享目录下的文件对应工作区中的同名相对路径。
+        if path.startswith("/shared/"):
+            # 去掉 /shared 前缀，保留工作区根路径所需的斜杠。
+            return path[len("/shared"):]
+        # 其他路径已经是文件工具可使用的路径，直接返回。
+        return path
+
+    def read(self, file_path: str, offset: int = 0, limit: int = 2000) -> ReadResult:
+        return super().read(self._workspace_path(file_path), offset, limit)
+
+    def ls(self, path: str) -> LsResult:
+        return super().ls(self._workspace_path(path))
+
+    def glob(self, pattern: str, path: str | None = None) -> GlobResult:
+        return super().glob(self._workspace_path(pattern), self._workspace_path(path) if path else path)
+
+    def grep(self, pattern: str, path: str | None = None, glob: str | None = None,
+             *, max_count: int | None = None, context_lines: int = 0) -> GrepResult:
+        return super().grep(pattern, self._workspace_path(path) if path else path, glob,
+                            max_count=max_count, context_lines=context_lines)
+
+    def write(self, file_path: str, content: str) -> WriteResult:
+        return WriteResult(error="审核 Agent 只能读取文件")
+
+    async def awrite(self, file_path: str, content: str) -> WriteResult:
+        return self.write(file_path, content)
+
+    def edit(self, file_path: str, old_string: str, new_string: str, replace_all: bool = False) -> EditResult:
+        return EditResult(error="审核 Agent 只能读取文件")
+
+    async def aedit(self, file_path: str, old_string: str, new_string: str, replace_all: bool = False) -> EditResult:
+        return self.edit(file_path, old_string, new_string, replace_all)
+
+    def delete(self, file_path: str) -> DeleteResult:
+        return DeleteResult(error="审核 Agent 只能读取文件")
+
+    async def adelete(self, file_path: str) -> DeleteResult:
+        return self.delete(file_path)
+
+    def upload_files(self, files: list[tuple[str, bytes]]) -> list[FileUploadResponse]:
+        return [FileUploadResponse(path=path, error="审核 Agent 只能读取文件") for path, _ in files]
+
+    async def aupload_files(self, files: list[tuple[str, bytes]]) -> list[FileUploadResponse]:
+        return self.upload_files(files)
 
 
 class ProjectDockerBackend(FilesystemBackend, SandboxBackendProtocol):

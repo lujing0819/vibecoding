@@ -4,6 +4,9 @@ import pytest
 from cdex.config import AgentConfig, ConfigurationError, ModelConfig
 from cdex.engine import AgentEngine, create_agent_engine
 from cdex.events import EventDispatcher
+from cdex.goal import GoalReview
+from cdex.sandbox_backend import ReviewFilesystemBackend
+from deepagents.backends import CompositeBackend
 from deepagents_docker import DockerError
 
 
@@ -285,4 +288,104 @@ def test_engine_does_not_fallback_when_docker_is_unavailable(monkeypatch, tmp_pa
 
     assert captured["shared_dir"].name == "sandbox"
     assert captured["shared_dir"].parent.name == "cdex"
+
+
+def test_review_engine_uses_separate_read_only_graph_without_memory(tmp_path, monkeypatch):
+    config = AgentConfig(
+        model=ModelConfig(model_name="test", api_key="key", base_url="https://example.test/v1"),
+        project_root=tmp_path,
+    )
+    captured = []
+
+    def fake_agent(**kwargs):
+        captured.append(kwargs)
+        return object()
+
+    monkeypatch.setattr("cdex.engine.create_deep_agent", fake_agent)
+    monkeypatch.setattr("cdex.engine.ProjectDockerBackend", lambda **kwargs: pytest.fail("Docker was started"))
+    monkeypatch.setattr("cdex.engine.build_agent_tools", lambda *args, **kwargs: pytest.fail("default tools were loaded"))
+    monkeypatch.setattr("cdex.engine.MCPManager", lambda *args, **kwargs: pytest.fail("MCP was started"))
+
+    first = create_agent_engine(config=config, review_mode=True)
+    second = create_agent_engine(config=config, review_mode=True)
+    first.close()
+    second.close()
+
+    assert first.thread_id != second.thread_id
+    assert all(settings["tools"] == [] and settings["middleware"] == [] for settings in captured)
+    assert all(settings["checkpointer"] is None for settings in captured)
+    assert all(isinstance(settings["backend"], ReviewFilesystemBackend) for settings in captured)
+    assert all(settings["skills"] is None for settings in captured)
+    assert first._memory_scheduler is None
+    assert first._compression_middleware is None
+
+
+def test_main_agent_loads_system_and_user_skills_but_review_does_not(tmp_path, monkeypatch):
+    system_root = tmp_path / "system-skills"
+    rsi_root = tmp_path / "home" / ".cdex" / "rsi_skills"
+    user_root = tmp_path / "home" / ".cdxe" / "skills"
+    system_skill = system_root / "system-example" / "SKILL.md"
+    user_skill = user_root / "user-example" / "SKILL.md"
+    rsi_skill = rsi_root / "rsi-example" / "SKILL.md"
+    system_skill.parent.mkdir(parents=True)
+    user_skill.parent.mkdir(parents=True)
+    rsi_skill.parent.mkdir(parents=True)
+    system_skill.write_text("---\nname: system-example\ndescription: System skill\n---\nSystem instructions", encoding="utf-8")
+    user_skill.write_text("---\nname: user-example\ndescription: User skill\n---\nUser instructions", encoding="utf-8")
+    rsi_skill.write_text("---\nname: rsi-example\ndescription: RSI skill\n---\nRSI instructions", encoding="utf-8")
+    monkeypatch.setattr("cdex.engine.SYSTEM_SKILLS_ROOT", system_root)
+    monkeypatch.setattr("cdex.engine.RSI_SKILLS_ROOT", rsi_root)
+    monkeypatch.setattr("cdex.engine.USER_SKILLS_ROOT", user_root)
+    captured = []
+
+    class FakeBackend:
+        def close(self):
+            pass
+
+    class FakeMcp:
+        def start(self):
+            return type("Startup", (), {"tools": (), "warnings": ()})()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr("cdex.engine.ProjectDockerBackend", lambda **kwargs: FakeBackend())
+    monkeypatch.setattr("cdex.engine.MCPManager", lambda config: FakeMcp())
+    monkeypatch.setattr("cdex.engine.build_agent_tools", lambda *args, **kwargs: ())
+    monkeypatch.setattr("cdex.engine.create_deep_agent", lambda **kwargs: captured.append(kwargs) or object())
+    config = AgentConfig(
+        model=ModelConfig(model_name="test", api_key="key", base_url="https://example.test/v1"),
+        project_root=tmp_path,
+    )
+
+    main = create_agent_engine(config=config, memory_prompt_path=None)
+    review = create_agent_engine(config=config, review_mode=True)
+    try:
+        backend = captured[0]["backend"]
+        assert isinstance(backend, CompositeBackend)
+        assert captured[0]["skills"] == [
+            "/__cdex_system_skills/", "/__cdex_rsi_skills/", "/__cdxe_user_skills/",
+        ]
+        assert "System instructions" in backend.read("/__cdex_system_skills/system-example/SKILL.md").file_data["content"]
+        assert "User instructions" in backend.read("/__cdxe_user_skills/user-example/SKILL.md").file_data["content"]
+        assert "RSI instructions" in backend.read("/__cdex_rsi_skills/rsi-example/SKILL.md").file_data["content"]
+        assert backend.write("/__cdxe_user_skills/new.txt", "blocked").error
+        assert not (user_root / "new.txt").exists()
+        assert captured[1]["skills"] is None
+        assert isinstance(captured[1]["backend"], ReviewFilesystemBackend)
+    finally:
+        main.close()
+        review.close()
+
+
+def test_engine_returns_structured_review_without_recording():
+    class ReviewGraph:
+        def invoke(self, payload, config):
+            assert "审核" in payload["messages"][0].content
+            return {"structured_response": GoalReview(passed=False, feedback="缺少主题")}
+
+    engine = AgentEngine(ReviewGraph(), thread_id="review")
+    result = engine.invoke_structured("审核邮件")
+
+    assert result == GoalReview(passed=False, feedback="缺少主题")
 

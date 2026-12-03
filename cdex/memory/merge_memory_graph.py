@@ -5,17 +5,13 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import re
 from pathlib import Path
+
+from langchain_openai import ChatOpenAI
+from pydantic import BaseModel, Field
 
 from cdex.memory.environment import load_memory_env
 from cdex.paths import MEMORY_ROOT, USER_DATA_ROOT
-
-try:
-    from openai import OpenAI
-except ImportError as exc:
-    raise SystemExit("请先安装依赖：pip install openai") from exc
-
 
 ROOT = USER_DATA_ROOT
 GRAPH_DIR = MEMORY_ROOT / "graph"
@@ -23,18 +19,20 @@ MEMORY_PROMPT_PATH = MEMORY_ROOT / "memory_prompt.md"
 EXCLUDED_FILES = {"agent_memory_summary.md", "index.md"}
 
 
+class CandidateGroups(BaseModel):
+    groups: list[list[str]] = Field(description="可能合并的 Wiki 路径分组；没有候选则为空列表")
+
+
+class MergeDecision(BaseModel):
+    merge: bool
+    reason: str
+    new_path: str = ""
+    markdown: str = ""
+
+
 def load_env() -> None:
     """加载并返回所需数据。"""
     load_memory_env()
-
-
-def parse_json(content: str) -> object:
-    """解析输入并返回结构化结果。"""
-    content = content.strip()
-    fenced = re.search(r"```(?:json)?\s*(.*?)\s*```", content, re.DOTALL | re.IGNORECASE)
-    if fenced:
-        content = fenced.group(1).strip()
-    return json.loads(content)
 
 
 def graph_files(graph_dir: Path) -> dict[str, Path]:
@@ -46,17 +44,7 @@ def graph_files(graph_dir: Path) -> dict[str, Path]:
     }
 
 
-def call_json(client: OpenAI, model: str, prompt: str) -> object:
-    """实现 call_json 对应的内部处理逻辑。"""
-    response = client.chat.completions.create(
-        model=model,
-        messages=[{"role": "user", "content": prompt}],
-        temperature=0,
-    )
-    return parse_json(response.choices[0].message.content or "null")
-
-
-def candidate_groups(client: OpenAI, model: str, memory_prompt: str, paths: list[str]) -> list[list[str]]:
+def candidate_groups(client: ChatOpenAI, model: str, memory_prompt: str, paths: list[str]) -> list[list[str]]:
     """实现 candidate_groups 对应的内部处理逻辑。"""
     prompt = f"""你是 Markdown 记忆 Wiki 的重复主题发现器。
 根据 memory_prompt 中的路由摘要，找出主题高度重叠、边界难以区分、可能适合合并的 Wiki 文件。
@@ -66,7 +54,7 @@ def candidate_groups(client: OpenAI, model: str, memory_prompt: str, paths: list
 2. 每组至少两个不同文件；同一文件不能在多组出现。
 3. 只有宽泛相关但主题边界清晰的文件不要提名。
 4. 只能使用 available_paths 中的完整路径。
-5. 只输出 JSON 二维数组，例如 [["memory/graph/a.md","memory/graph/b.md"]]；没有候选则输出 []。
+5. 按结构化字段返回候选组；没有候选则返回空 groups。
 
 available_paths:
 {json.dumps(paths, ensure_ascii=False)}
@@ -74,9 +62,7 @@ available_paths:
 memory_prompt:
 {memory_prompt}
 """
-    value = call_json(client, model, prompt)
-    if not isinstance(value, list):
-        raise ValueError("候选识别结果必须是二维数组")
+    value = client.with_structured_output(CandidateGroups).invoke(prompt).groups
     available = set(paths)
     groups = []
     used = set()
@@ -90,7 +76,7 @@ memory_prompt:
     return groups
 
 
-def compare_group(client: OpenAI, model: str, group: list[str], files: dict[str, Path]) -> dict:
+def compare_group(client: ChatOpenAI, model: str, group: list[str], files: dict[str, Path]) -> dict:
     """实现 compare_group 对应的内部处理逻辑。"""
     documents = [
         {"path": path, "markdown": files[path].read_text(encoding="utf-8-sig")}
@@ -101,16 +87,7 @@ def compare_group(client: OpenAI, model: str, group: list[str], files: dict[str,
 只有满足以下条件才合并：主题实质重叠，合并后边界更清晰且不会丢失重要事实、限制、来源或关联。
 仅仅相关、互相引用或同属一个大类，不足以合并。
 
-若不合并，只输出：
-{{"merge":false,"reason":"原因"}}
-
-若合并，只输出：
-{{
-  "merge": true,
-  "reason": "原因",
-  "new_path": "memory/graph/稳定主题名.md",
-  "markdown": "合并后的完整 Markdown"
-}}
+若不合并，merge 为 false 并填写 reason；若合并，merge 为 true，填写 reason、new_path 和 markdown。
 
 合并文档要求：
 - 保留所有有效 source_notes、related_wiki、正文事实和限定条件；
@@ -119,15 +96,12 @@ def compare_group(client: OpenAI, model: str, group: list[str], files: dict[str,
 - related_wiki 不得引用本组即将删除的旧文件；
 - new_path 不得与组外已有文件冲突；
 - 文件名不含时间戳或随机 ID；
-- 只输出 JSON，不要代码围栏。
+- 按结构化字段返回审查结果。
 
 documents:
 {json.dumps(documents, ensure_ascii=False)}
 """
-    result = call_json(client, model, prompt)
-    if not isinstance(result, dict) or not isinstance(result.get("merge"), bool):
-        raise ValueError("合并审查结果格式无效")
-    return result
+    return client.with_structured_output(MergeDecision).invoke(prompt).model_dump()
 
 
 def safe_new_path(graph_dir: Path, relative: str, old_paths: set[Path]) -> Path:
@@ -141,7 +115,7 @@ def safe_new_path(graph_dir: Path, relative: str, old_paths: set[Path]) -> Path:
     return target
 
 
-def rebuild_memory_prompt(client: OpenAI, model: str, files: dict[str, Path]) -> str:
+def rebuild_memory_prompt(client: ChatOpenAI, model: str, files: dict[str, Path]) -> str:
     """实现 rebuild_memory_prompt 对应的内部处理逻辑。"""
     summaries = [
         {"path": path, "markdown": file.read_text(encoding="utf-8-sig")}
@@ -160,12 +134,8 @@ def rebuild_memory_prompt(client: OpenAI, model: str, files: dict[str, Path]) ->
 Wiki 文件：
 {json.dumps(summaries, ensure_ascii=False)}
 """
-    response = client.chat.completions.create(
-        model=model,
-        messages=[{"role": "user", "content": prompt}],
-        temperature=0,
-    )
-    content = (response.choices[0].message.content or "").strip()
+    response = client.invoke(prompt)
+    content = (response.content or "").strip()
     if not content:
         raise ValueError("模型未返回 memory_prompt 内容")
     return content
@@ -188,7 +158,7 @@ def main() -> int:
     if not args.prompt.exists():
         raise SystemExit(f"memory_prompt 不存在：{args.prompt}")
 
-    client = OpenAI(api_key=api_key, base_url=base_url)
+    client = ChatOpenAI(model=model, api_key=api_key, base_url=base_url, temperature=0)
     files = graph_files(args.graph)
     groups = candidate_groups(
         client, model, args.prompt.read_text(encoding="utf-8-sig"), list(files)

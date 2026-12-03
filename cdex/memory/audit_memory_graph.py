@@ -11,15 +11,12 @@ import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 
+from langchain_openai import ChatOpenAI
+from pydantic import BaseModel, Field
+from typing import Literal
+
 from cdex.memory.environment import load_memory_env
 from cdex.paths import MEMORY_DATABASE_PATH, MEMORY_ROOT, USER_DATA_ROOT
-
-# OpenAI SDK 用于调用 .env 中配置的 OpenAI 兼容模型服务。
-try:
-    from openai import OpenAI
-except ImportError as exc:
-    raise SystemExit("请先安装依赖：pip install openai") from exc
-
 
 # 项目根目录，即当前脚本所在目录。
 ROOT = USER_DATA_ROOT
@@ -145,21 +142,10 @@ def raw_records(connection: sqlite3.Connection, notes: list[Path]) -> list[dict]
     return records
 
 
-def parse_response(content: str) -> dict:
-    """解析并校验模型返回的审计 JSON。"""
-    # 移除模型输出前后的空白字符。
-    content = content.strip()
-    # 兼容模型偶尔包裹的 Markdown JSON 代码块。
-    fenced = re.search(r"```(?:json)?\s*(.*?)\s*```", content, re.DOTALL | re.IGNORECASE)
-    if fenced:
-        # 只保留代码块内部的 JSON 正文。
-        content = fenced.group(1).strip()
-    # JSON 语法错误直接抛出，避免错误结果写入 Graph。
-    result = json.loads(content)
-    # 只接受约定的对象结构和三种状态。
-    if not isinstance(result, dict) or result.get("status") not in {"consistent", "corrected", "insufficient"}:
-        raise ValueError("模型返回格式无效")
-    return result
+class AuditResult(BaseModel):
+    status: Literal["consistent", "corrected", "insufficient"]
+    reason: str
+    corrected_markdown: str = Field(description="仅 corrected 时填写完整 Markdown，否则为空字符串")
 
 
 def audit_prompt(graph_path: Path, graph_content: str, notes: list[Path], records: list[dict]) -> str:
@@ -191,10 +177,7 @@ def audit_prompt(graph_path: Path, graph_content: str, notes: list[Path], record
 4. 若原始数据足够且无矛盾，status 为 consistent。
 5. 若有矛盾，status 为 corrected，并在 corrected_markdown 返回修正后的完整 Markdown。
 6. 若无法定位原始数据或证据不足，status 为 insufficient，不修改文件。
-7. 只输出 JSON，不要代码围栏或解释文字。
-
-输出格式：
-{"status":"consistent|corrected|insufficient","reason":"简要原因","corrected_markdown":"仅 corrected 时填写完整 Markdown，否则为空字符串"}
+7. 按结构化字段返回审核结果。
 
 输入：
 """ + json.dumps(payload, ensure_ascii=False)
@@ -235,7 +218,7 @@ def main() -> int:
     # 读取历史审计结果，用于增量跳过。
     state = read_state()
     # 初始化 OpenAI 兼容客户端。
-    client = OpenAI(api_key=api_key, base_url=base_url)
+    auditor = ChatOpenAI(model=model, api_key=api_key, base_url=base_url, temperature=0).with_structured_output(AuditResult)
     # 统计各类处理结果，最后统一输出。
     counts = {"consistent": 0, "corrected": 0, "insufficient": 0, "skipped": 0}
 
@@ -262,13 +245,7 @@ def main() -> int:
                 result = {"status": "insufficient", "reason": "未找到来源 Notes 或数据库原文", "corrected_markdown": ""}
             else:
                 # 将单个 Wiki、来源 Notes 和数据库证据提交给模型核验。
-                response = client.chat.completions.create(
-                    model=model,
-                    messages=[{"role": "user", "content": audit_prompt(graph_path, content, notes, records)}],
-                    temperature=0,
-                )
-                # 解析第一条模型回复；空回复按非法空对象处理。
-                result = parse_response(response.choices[0].message.content or "{}")
+                result = auditor.invoke(audit_prompt(graph_path, content, notes, records)).model_dump()
 
             # 获取模型判定状态。
             status = result["status"]

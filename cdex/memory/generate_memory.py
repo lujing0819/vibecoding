@@ -12,14 +12,11 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+from langchain_openai import ChatOpenAI
+from pydantic import BaseModel, Field
+
 from cdex.memory.environment import load_memory_env
 from cdex.paths import MEMORY_DATABASE_PATH, MEMORY_ROOT, USER_DATA_ROOT
-
-try:
-    from openai import OpenAI
-except ImportError as exc:
-    raise SystemExit("请先安装依赖：pip install openai") from exc
-
 
 ROOT = USER_DATA_ROOT
 DB_PATH = MEMORY_DATABASE_PATH
@@ -28,6 +25,20 @@ NOTES_DIR = MEMORY_ROOT / "notes"
 STATE_PATH = MEMORY_ROOT / "state.json"
 BATCH_SIZE = 20
 MAX_EXISTING_MEMORIES = 50
+
+
+class MemoryItem(BaseModel):
+    title: str
+    summary: str
+    content: str
+    importance: int
+    sources: list[str]
+    role: str
+    category: str
+
+
+class MemoryExtraction(BaseModel):
+    items: list[MemoryItem] = Field(description="可保存的长期记忆；没有则返回空列表")
 
 SQL = """
 SELECT
@@ -77,22 +88,6 @@ def read_rows(last_time_created: int) -> list[dict]:
         for role, text, time_created in rows
         if time_created > last_time_created
     ]
-
-
-def extract_json(content: str) -> list[dict]:
-    """实现 extract_json 对应的内部处理逻辑。"""
-    content = content.strip()
-    if content.lower() == "invalid":
-        return []
-    fenced = re.search(r"```(?:json)?\s*(.*?)\s*```", content, re.DOTALL | re.IGNORECASE)
-    if fenced:
-        content = fenced.group(1)
-    parsed = json.loads(content)
-    if isinstance(parsed, dict):
-        parsed = [parsed]
-    if not isinstance(parsed, list):
-        raise ValueError("模型输出必须是 JSON 数组或 Invalid")
-    return [item for item in parsed if isinstance(item, dict)]
 
 
 def safe_name(value: str) -> str:
@@ -171,7 +166,7 @@ def main() -> int:
         return 0
 
     prompt_template = PROMPT_PATH.read_text(encoding="utf-8-sig")
-    client = OpenAI(api_key=api_key, base_url=base_url)
+    extractor = ChatOpenAI(model=model, api_key=api_key, base_url=base_url, temperature=0.1).with_structured_output(MemoryExtraction)
     for start in range(0, len(rows), BATCH_SIZE):
         batch = rows[start : start + BATCH_SIZE]
         dialogue = "\n".join(
@@ -181,19 +176,13 @@ def main() -> int:
         instruction = (
             f"{prompt_template}\n\n"
             "## 本次输出协议\n\n"
-            "只输出 JSON 数组，不要输出 Markdown 代码围栏或解释文字；如果没有可保存的长期记忆，"
-            "只输出 Invalid。数组中每个对象必须包含 title、summary、content、importance、"
+            "如果没有可保存的长期记忆，返回空 items。每条记忆必须包含 title、summary、content、importance、"
             "sources、role、category。category 必须是提示词规定的四类之一。\n\n"
             f"## 已有记忆\n\n{existing_memories}\n\n"
             f"## 待提取的对话数据\n\n{dialogue}"
         )
-        response = client.chat.completions.create(
-            model=model,
-            messages=[{"role": "user", "content": instruction}],
-            temperature=0.1,
-        )
-        content = response.choices[0].message.content or "Invalid"
-        items = extract_json(content)
+        response = extractor.invoke(instruction)
+        items = [item.model_dump() for item in response.items]
         write_notes(items, batch)
         write_state(max(row["time_created"] for row in batch))
         print(f"已处理 {start + len(batch)}/{len(rows)} 条文本，生成 {len(items)} 条候选记忆。")
