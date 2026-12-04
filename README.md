@@ -84,11 +84,15 @@ print(answer)
 Agent 默认还会在最后加载 `~/.cdex/memory/memory_prompt.md`，用于按主题路由长期记忆；
 传入 `memory_prompt_path=None` 可以显式关闭该加载行为。
 
-Agent 技能分别放在包内 `cdex/skills/` 和用户目录 `~/.cdex/skills/`。
+Agent 技能分别放在包内 `cdex/skills/`、`~/.cdex/rsi_skills/` 和用户目录
+`~/.cdex/skills/`。
 每个技能使用独立子目录和 `SKILL.md`，文件顶部需要包含与目录名一致的 `name`
 及 `description` 的 YAML frontmatter，例如 `~/.cdex/skills/example/SKILL.md`。
-启动 Agent 时按系统技能、用户技能的顺序发现；同名时用户技能优先。
-技能文件通过只读虚拟路径供 Agent 按需读取，review Agent 不加载技能。
+普通 Agent 可调用 `search_skill` 搜索技能，再用 `install_skill` 指定
+`owner/repo` 和 skill 名称。安装工具通过 `npx skills-cn` 下载，并将技能复制到
+`~/.cdex/skills/<name>/`；已有同名目录不会覆盖。安装后重新启动 Agent 即可发现。
+主 Agent 只读取技能名称和描述，调用 `run_skill(skill_name, task)` 时由一次性子 Agent
+读取正文并执行；主会话只保留执行结果。review Agent 不加载技能。
 
 普通 Agent 每轮任务完成后，将输入、回答和模型/工具消息异步写入
 `~/.cdex/trace/` 的独立 JSON 文件。目标模式汇总所有尝试与审核事件，
@@ -99,7 +103,7 @@ Agent 技能分别放在包内 `cdex/skills/` 和用户目录 `~/.cdex/skills/`�
 生成器只向模型提供脱敏后的任务摘要、工具名称及参数名、调用顺序和成败状态，
 不提供搜索结果或读取的文档内容。已处理 trace 的哈希记录在输出目录的
 `.create_skiil_state.json`，重复运行会跳过；现有技能不会被覆盖。
-主 Agent 会读取系统、生成、用户三个技能目录，review Agent 不加载技能。
+主 Agent 会读取上述三个技能目录，review Agent 不加载技能。
 
 如果需要启用语义检索，可注入批量 embedding 函数：
 

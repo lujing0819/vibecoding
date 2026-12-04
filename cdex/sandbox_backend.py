@@ -8,12 +8,15 @@ import shlex
 import shutil
 from pathlib import Path
 
+import yaml
+
 from deepagents.backends import FilesystemBackend
 from deepagents.backends.protocol import (
     DeleteResult,
     EditResult,
     ExecuteResponse,
     FileUploadResponse,
+    FileDownloadResponse,
     GlobResult,
     GrepResult,
     LsResult,
@@ -87,6 +90,46 @@ class ReviewFilesystemBackend(FilesystemBackend):
 
     async def aupload_files(self, files: list[tuple[str, bytes]]) -> list[FileUploadResponse]:
         return self.upload_files(files)
+
+
+class SkillIndexBackend(ReviewFilesystemBackend):
+    """只向主 Agent 暴露技能元数据，不暴露正文或附件。"""
+
+    def read(self, file_path: str, offset: int = 0, limit: int = 2000) -> ReadResult:
+        return ReadResult(error="技能正文只能通过 run_skill 在独立 Agent 中使用")
+
+    def grep(self, pattern: str, path: str | None = None, glob: str | None = None,
+             *, max_count: int | None = None, context_lines: int = 0) -> GrepResult:
+        return GrepResult(error="技能目录不支持正文搜索；请使用技能名称和描述选择 run_skill")
+
+    async def agrep(self, pattern: str, path: str | None = None, glob: str | None = None,
+                    *, max_count: int | None = None, context_lines: int = 0) -> GrepResult:
+        return self.grep(pattern, path, glob, max_count=max_count, context_lines=context_lines)
+
+    def download_files(self, paths: list[str]) -> list[FileDownloadResponse]:
+        responses = super().download_files(paths)
+        for response in responses:
+            if response.error or response.content is None:
+                continue
+            if Path(response.path).name != "SKILL.md":
+                response.content = None
+                response.error = "permission_denied"
+                continue
+            match = re.match(rb"\A---\r?\n.*?\r?\n---\r?\n", response.content, re.DOTALL)
+            if match is None:
+                response.content = b""
+                continue
+            try:
+                frontmatter = yaml.safe_load(match.group(0).decode("utf-8").split("---", 2)[1])
+            except (UnicodeDecodeError, yaml.YAMLError):
+                response.content = b""
+                continue
+            if not isinstance(frontmatter, dict):
+                response.content = b""
+                continue
+            metadata = {key: frontmatter[key] for key in ("name", "description") if key in frontmatter}
+            response.content = f"---\n{yaml.safe_dump(metadata, allow_unicode=True)}---\n".encode("utf-8")
+        return responses
 
 
 class ProjectDockerBackend(FilesystemBackend, SandboxBackendProtocol):

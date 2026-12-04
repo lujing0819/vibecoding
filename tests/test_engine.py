@@ -7,6 +7,7 @@ from cdex.events import EventDispatcher
 from cdex.goal import GoalReview
 from cdex.sandbox_backend import ReviewFilesystemBackend
 from deepagents.backends import CompositeBackend
+from deepagents.middleware.skills import SkillsMiddleware
 from deepagents_docker import DockerError
 
 
@@ -146,6 +147,16 @@ def test_engine_forwards_nested_tool_events_through_same_callback():
     events = []
 
     engine.invoke("读取 README", progress_callback=events.append)
+
+    assert events[0] == {"type": "nested_model", "source": "code_tool", "call": 1}
+
+
+def test_engine_stream_forwards_nested_events():
+    dispatcher = EventDispatcher()
+    engine = AgentEngine(NestedEventGraph(dispatcher), event_dispatcher=dispatcher)
+    events = []
+
+    list(engine.stream("读取 README", progress_callback=events.append))
 
     assert events[0] == {"type": "nested_model", "source": "code_tool", "call": 1}
 
@@ -370,12 +381,18 @@ def test_main_agent_loads_system_and_user_skills_but_review_does_not(tmp_path, m
     try:
         backend = captured[0]["backend"]
         assert isinstance(backend, CompositeBackend)
-        assert captured[0]["skills"] == [
+        assert captured[0]["skills"] is None
+        skills_middleware = next(item for item in captured[0]["middleware"] if isinstance(item, SkillsMiddleware))
+        assert skills_middleware.sources == [
             "/__cdex_system_skills/", "/__cdex_rsi_skills/", "/__cdex_user_skills/",
         ]
-        assert "System instructions" in backend.read("/__cdex_system_skills/system-example/SKILL.md").file_data["content"]
-        assert "User instructions" in backend.read("/__cdex_user_skills/user-example/SKILL.md").file_data["content"]
-        assert "RSI instructions" in backend.read("/__cdex_rsi_skills/rsi-example/SKILL.md").file_data["content"]
+        assert "run_skill" in skills_middleware.system_prompt_template
+        assert backend.read("/__cdex_system_skills/system-example/SKILL.md").error
+        assert backend.read("/__cdex_user_skills/user-example/SKILL.md").error
+        assert backend.read("/__cdex_rsi_skills/rsi-example/SKILL.md").error
+        metadata = backend.download_files(["/__cdex_user_skills/user-example/SKILL.md"])[0].content
+        assert b"description: User skill" in metadata
+        assert b"User instructions" not in metadata
         assert backend.write("/__cdex_user_skills/new.txt", "blocked").error
         assert not (user_root / "new.txt").exists()
         assert captured[1]["skills"] is None

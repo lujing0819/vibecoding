@@ -15,6 +15,7 @@ from uuid import uuid4
 # create_deep_agent 负责把模型、工具、中间件和状态存储编译成可执行 Agent 图。
 from deepagents import create_deep_agent
 from deepagents.backends import CompositeBackend
+from deepagents.middleware.skills import SkillsMiddleware
 # DockerSandbox 将 Deep Agents 的文件工具绑定到项目目录，并在 Docker 容器内执行命令。
 from deepagents_docker import DockerError
 # AIMessage、HumanMessage 是 LangChain 标准消息类型；BaseMessage 用于通用消息处理。
@@ -44,7 +45,7 @@ from cdex.paths import MEMORY_PROMPT_PATH, RSI_SKILLS_ROOT, SYSTEM_SKILLS_ROOT, 
 # PromptLoader 负责确定性拼装 system、user 和 memory 多层提示词。
 from cdex.prompts import PromptLoader
 from cdex.prompts.loader import WORKSPACE_PROMPT_BOUNDARY, WORKSPACE_PROMPT_END_BOUNDARY
-from cdex.sandbox_backend import ProjectDockerBackend, ReviewFilesystemBackend
+from cdex.sandbox_backend import ProjectDockerBackend, ReviewFilesystemBackend, SkillIndexBackend
 from cdex.wsl_sandbox import WslSandboxError
 # build_agent_tools 是 cdex/tools 的唯一装配入口，返回主 Agent 的完整工具列表。
 from cdex.tools import build_agent_tools
@@ -207,7 +208,8 @@ class AgentEngine:
                         progress_callback(progress)
         return result
 
-    def stream(self, message: str, trace_sink: Callable[[dict[str, Any]], None] | None = None) -> Iterator[str]:
+    def stream(self, message: str, trace_sink: Callable[[dict[str, Any]], None] | None = None,
+               progress_callback: Callable[[dict[str, Any]], None] | None = None) -> Iterator[str]:
         """流式运行 Agent，在每次状态更新出现 AI 文本时向调用方产出内容。"""
         # 与 invoke 保持相同的输入校验，防止两种接口行为不一致。
         if not message.strip():
@@ -219,6 +221,16 @@ class AgentEngine:
         # stream 返回图执行过程中的多个状态快照，而不是只返回最终状态。
         completed = False
         user_message_id = f"usr_{uuid4().hex}"
+        with self._event_dispatcher.bind(progress_callback):
+            yield from self._stream_messages(message, user_message_id)
+        completed = True
+        self._finish_trace(message, _last_text(self._conversation_messages), self._conversation_messages,
+                           user_message_id, trace_sink)
+        # 只有流被完整消费后才视为本轮成功结束，提前取消时不触发记忆生成。
+        if completed and self._memory_scheduler is not None:
+            self._memory_scheduler.notify()
+
+    def _stream_messages(self, message: str, user_message_id: str) -> Iterator[str]:
         for event in self._graph.stream(
             # 每次用户输入都有独立 ID，以支持数据库去重与来源追踪。
             {"messages": [HumanMessage(content=message, id=user_message_id)]},
@@ -237,12 +249,6 @@ class AgentEngine:
                 # 不向调用方产出空字符串，避免制造没有内容的流事件。
                 if text:
                     yield text
-        completed = True
-        self._finish_trace(message, _last_text(self._conversation_messages), self._conversation_messages,
-                           user_message_id, trace_sink)
-        # 只有流被完整消费后才视为本轮成功结束，提前取消时不触发记忆生成。
-        if completed and self._memory_scheduler is not None:
-            self._memory_scheduler.notify()
 
     def _finish_trace(
         self,
@@ -321,6 +327,7 @@ def create_agent_engine(
         backend = ReviewFilesystemBackend(settings.project_root)
         agent_backend = backend
         skill_sources = None
+        skill_backend = None
         mcp_manager = None
         mcp_tools = ()
         mcp_warnings = ()
@@ -332,10 +339,12 @@ def create_agent_engine(
         USER_SKILLS_ROOT.mkdir(parents=True, exist_ok=True)
         RSI_SKILLS_ROOT.mkdir(parents=True, exist_ok=True)
         skill_sources = ["/__cdex_system_skills/", "/__cdex_rsi_skills/", "/__cdex_user_skills/"]
+        skill_roots = (SYSTEM_SKILLS_ROOT, RSI_SKILLS_ROOT, USER_SKILLS_ROOT)
         agent_backend = CompositeBackend(default=backend, routes={
-            skill_sources[0]: ReviewFilesystemBackend(SYSTEM_SKILLS_ROOT),
-            skill_sources[1]: ReviewFilesystemBackend(RSI_SKILLS_ROOT),
-            skill_sources[2]: ReviewFilesystemBackend(USER_SKILLS_ROOT),
+            source: SkillIndexBackend(root) for source, root in zip(skill_sources, skill_roots)
+        })
+        skill_backend = CompositeBackend(default=backend, routes={
+            source: ReviewFilesystemBackend(root) for source, root in zip(skill_sources, skill_roots)
         })
         mcp_manager = MCPManager(settings.mcp)
         mcp_startup = mcp_manager.start()
@@ -388,6 +397,10 @@ def create_agent_engine(
             settings,
             model=model,
             backend=agent_backend,
+            event_dispatcher=event_dispatcher,
+            skill_backend=skill_backend,
+            skill_roots=skill_roots,
+            skill_sources=skill_sources,
             embedder=embedder,
             search_transport=search_transport,
             additional_tools=tools,
@@ -399,12 +412,23 @@ def create_agent_engine(
         model=model,
         # Deep Agents 自带文件、grep、glob、execute；此处只注册额外和外部工具。
         tools=list(agent_tools),
-        skills=skill_sources,
+        skills=None,
         response_format=response_format,
         # 系统提示词包含基础安全约束、产品规范、场景规则和记忆路由。
         system_prompt=system_prompt,
         # 模型记录中间件包裹每一次模型调用，但不改变请求和响应内容。
         middleware=[] if review_mode else [
+            SkillsMiddleware(
+                backend=agent_backend,
+                sources=skill_sources,
+                system_prompt=(
+                    "可用技能目录：\n{skills_locations}\n"
+                    "技能加载提示：\n{skills_load_warnings}\n"
+                    "可用技能：\n{skills_list}\n"
+                    "需要使用技能时，按名称调用 run_skill(skill_name, task)。"
+                    "不要读取或检索技能目录中的 SKILL.md 正文。"
+                ),
+            ),
             runtime_context_middleware,
             workspace_context_middleware,
             code_completion_middleware,

@@ -780,3 +780,8 @@ def test_web_progress_messages_include_tool_names():
     assert web._web_progress_message({
         "type": "nested_tool_start", "tool": "local_execute"
     }) == "代码工具正在执行 local_execute"
+    assert web._web_progress_message({
+        "type": "sub_agent_tool_start", "tool": "read_file"
+    }) == "sub_agent 正在执行工具 read_file"
+    assert "event.source==='sub_agent'" in web.WEB_PAGE
+    assert "event.type==='goal_sub_agent'" in web.WEB_PAGE

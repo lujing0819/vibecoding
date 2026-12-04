@@ -10,6 +10,9 @@ from langchain_core.messages import HumanMessage
 from langchain_core.tools import BaseTool, StructuredTool
 from pydantic import BaseModel, Field
 
+from cdex.events import EventDispatcher
+from cdex.tools.agent_stream import stream_sub_agent
+
 
 SUBAGENT_SYSTEM_PROMPT = """你是主 Agent 调用的执行型 subagent。
 
@@ -34,6 +37,7 @@ def create_subagent_tool(
     backend: Any,
     *,
     tools: Sequence[BaseTool] = (),
+    event_dispatcher: EventDispatcher | None = None,
     agent_factory: Callable[..., Any] = create_deep_agent,
 ) -> BaseTool:
     """创建单层 subagent 工具，并继承主 Agent 除 subagent 外的工具。"""
@@ -51,7 +55,7 @@ def create_subagent_tool(
         task = input.strip()
         if not task:
             raise ValueError("subagent input 不能为空")
-        result = graph.invoke({"messages": [HumanMessage(content=task)]})
+        result = stream_sub_agent(graph, task, event_dispatcher)
         structured = result.get("structured_response")
         if structured is None:
             raise RuntimeError("subagent 未返回符合 SubagentResult 的结构化结果")

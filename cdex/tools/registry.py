@@ -4,6 +4,7 @@ from __future__ import annotations
 
 # Sequence 表示调用方只依赖有序工具集合，不要求返回值必须是可变 list。
 from collections.abc import Sequence
+from pathlib import Path
 
 # BaseTool 是所有 LangChain 工具的共同基类，作为注册表的统一返回类型。
 from langchain_core.tools import BaseTool
@@ -12,6 +13,7 @@ from langchain_openai import OpenAIEmbeddings
 
 # AgentConfig 集中提供项目根目录、模型、搜索、文件读取和 rerank 配置。
 from cdex.config import AgentConfig
+from cdex.events import EventDispatcher
 # code_tool 依赖 Docker backend，但仍由统一注册表创建。
 from cdex.tools.code_tool import create_code_tool
 # 文件读取工具按 token 数在全文、摘要和 RAG 三种策略间切换。
@@ -24,7 +26,9 @@ from cdex.tools.local_execute import create_local_execute_tool
 from cdex.tools.memory_reader import create_memory_read_tool
 # 语义检索工具使用调用方可选注入的 embedding 函数检索工作区文本。
 from cdex.tools.semantic_search import Embedder, SemanticSearchService, create_semantic_search_tool
+from cdex.tools.skill_installer import create_skill_installer_tools
 # subagent 最后创建，并继承注册表中除 subagent 自身外的全部工具。
+from cdex.tools.run_skill import create_run_skill_tool
 from cdex.tools.subagent import create_subagent_tool
 # Web 搜索工具支持替换 HTTP 传输层，便于测试和自定义网络环境。
 from cdex.tools.web_search import DeepSeekSearchClient, Transport, create_web_search_tool
@@ -55,6 +59,10 @@ def build_agent_tools(
     *,
     model: object,
     backend: object,
+    event_dispatcher: EventDispatcher | None = None,
+    skill_backend: object | None = None,
+    skill_roots: Sequence[Path] = (),
+    skill_sources: Sequence[str] = (),
     embedder: Embedder | None = None,
     search_transport: Transport | None = None,
     additional_tools: Sequence[BaseTool] = (),
@@ -136,9 +144,14 @@ def build_agent_tools(
         code_tool,
         *additional_tools,
         *mcp_tools,
+        *create_skill_installer_tools(),
     ]
     # subagent 使用相同模型/backend/工具，但无法递归创建另一个 subagent。
-    subagent = create_subagent_tool(model, backend, tools=shared_tools)
+    subagent = create_subagent_tool(model, backend, tools=shared_tools, event_dispatcher=event_dispatcher)
+    run_skill = create_run_skill_tool(
+        model, skill_backend or backend, skill_roots=skill_roots,
+        skill_sources=skill_sources, tools=shared_tools, event_dispatcher=event_dispatcher,
+    )
     # 返回顺序保持稳定，主 Agent可直接使用，无需在 engine.py 识别具体工具。
-    return [*shared_tools, subagent]
+    return [*shared_tools, subagent, run_skill]
 

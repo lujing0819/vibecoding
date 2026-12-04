@@ -90,7 +90,13 @@ class WorkspaceRegistry:
                     lambda prompt: self._review_goal(root, prompt),
                     record_goal_event,
                     max_attempts=settings.goal.max_attempts,
-                    stream_agent=lambda prompt: self.stream(workspace, prompt, trace_sink=attempt_traces.append),
+                    stream_agent=lambda prompt: self.stream(
+                        workspace, prompt, trace_sink=attempt_traces.append,
+                        progress_callback=lambda event: record_goal_event({
+                            "type": "goal_sub_agent", "goal": scheduled.goal,
+                            "text": _web_progress_message(event),
+                        }) if event.get("source") == "sub_agent" else None,
+                    ),
                     on_complete=finish_goal_trace,
                 )
                 self._goals[root] = runner
@@ -196,7 +202,8 @@ class WorkspaceRegistry:
             return engine.invoke(message, progress_callback=progress_callback)
 
     def stream(self, workspace: str, message: str,
-               trace_sink: Callable[[dict[str, Any]], None] | None = None) -> Iterator[str]:
+               trace_sink: Callable[[dict[str, Any]], None] | None = None,
+               progress_callback: Callable[[dict[str, Any]], None] | None = None) -> Iterator[str]:
         root = _validate_workspace(workspace)
         if not message.strip():
             raise ValueError("消息不能为空")
@@ -206,8 +213,8 @@ class WorkspaceRegistry:
                 engine = self._engine_factory(project_root=root)
                 self._engines[root] = engine
         with self._execution_lock:
-            if trace_sink is not None and isinstance(engine, AgentEngine):
-                yield from engine.stream(message, trace_sink=trace_sink)
+            if isinstance(engine, AgentEngine):
+                yield from engine.stream(message, trace_sink=trace_sink, progress_callback=progress_callback)
             else:
                 yield from engine.stream(message)
 
@@ -639,6 +646,16 @@ def _web_progress_message(event: dict[str, Any]) -> str:
         return f"工具 {tool} 执行{'失败' if event.get('status') == 'failed' else '完成'}"
     if event_type == "agent":
         return "Agent 正在整理结果"
+    if event_type == "sub_agent_start":
+        return "sub_agent 开始执行"
+    if event_type == "sub_agent_text":
+        return f"sub_agent：{event.get('text', '')}"
+    if event_type == "sub_agent_tool_start":
+        return f"sub_agent 正在执行工具 {tool}"
+    if event_type == "sub_agent_tool_end":
+        return f"sub_agent 工具 {tool} 执行{'失败' if event.get('status') == 'failed' else '完成'}"
+    if event_type == "sub_agent_end":
+        return "sub_agent 执行结束"
     if event_type == "nested_start":
         return "代码工具开始执行"
     if event_type == "nested_model":
@@ -720,7 +737,7 @@ const ws=document.querySelector('#workspace'),msg=document.querySelector('#messa
 function add(text,kind){const el=document.createElement('div');el.className='message '+kind;el.textContent=text;box.append(el);box.scrollTop=box.scrollHeight;return el}
 const loopBox=document.querySelector('#loop-messages');let loopCursor=0,loopWorkspace='',loopRefreshing=false;
 function addLoop(text,kind='agent'){const el=document.createElement('div');el.className='message '+kind;el.textContent=text;loopBox.append(el);loopBox.scrollTop=loopBox.scrollHeight;return el}
-async function refreshLoopEvents(){if(loopRefreshing)return;const workspace=ws.value.trim();if(!workspace)return;loopRefreshing=true;try{if(workspace!==loopWorkspace){loopWorkspace=workspace;loopCursor=0;loopBox.replaceChildren()}const res=await fetch('/api/loop/events',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({workspace,since:loopCursor})});const data=await res.json();if(!res.ok)throw new Error(data.error||'后台任务读取失败');if(workspace!==ws.value.trim())return;for(const event of data.events){if(event.type==='goal_phase'){addLoop('第 '+event.attempt+' 次尝试：'+(event.phase==='reviewing'?'正在审核结果':'正在执行任务'));continue}if(event.type==='scheduled')addLoop('每 '+event.interval_seconds+' 秒执行：'+event.task);else if(event.type==='goal_started')addLoop('目标已启动：'+event.goal);else if(event.type==='goal_attempt')addLoop('开始第 '+event.attempt+'/'+event.max_attempts+' 次尝试：'+event.goal);else if(event.type==='goal_progress')addLoop('第 '+event.attempt+' 次尝试过程：'+event.text.slice(0,100));else if(event.type==='goal_result'){addLoop('第 '+event.attempt+' 次尝试'+(event.passed?'验证通过':'验证未通过')+'：'+event.goal+'\\n'+event.answer+(event.feedback?'\\n反馈：'+event.feedback:''));refreshTokenUsage().catch(()=>{})}else if(event.type==='goal_finished')addLoop('目标模式已结束：'+(event.status==='passed'?'目标已完成':event.status==='exhausted'?'已达到执行次数上限，目标未完成':'执行出错')+'（共 '+event.attempt+' 次尝试）',event.status==='passed'?'agent':'error');else if(event.type==='goal_error')addLoop(event.goal+'\\n'+event.error,'error');else if(event.type==='stopped')addLoop('后台任务已停止');else if(event.type==='result')addLoop(event.task+'\\n'+event.answer);else addLoop(event.task+'\\n'+event.error,'error')}loopCursor=data.next}finally{loopRefreshing=false}}
+async function refreshLoopEvents(){if(loopRefreshing)return;const workspace=ws.value.trim();if(!workspace)return;loopRefreshing=true;try{if(workspace!==loopWorkspace){loopWorkspace=workspace;loopCursor=0;loopBox.replaceChildren()}const res=await fetch('/api/loop/events',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({workspace,since:loopCursor})});const data=await res.json();if(!res.ok)throw new Error(data.error||'后台任务读取失败');if(workspace!==ws.value.trim())return;for(const event of data.events){if(event.type==='goal_phase'){addLoop('第 '+event.attempt+' 次尝试：'+(event.phase==='reviewing'?'正在审核结果':'正在执行任务'));continue}if(event.type==='scheduled')addLoop('每 '+event.interval_seconds+' 秒执行：'+event.task);else if(event.type==='goal_started')addLoop('目标已启动：'+event.goal);else if(event.type==='goal_attempt')addLoop('开始第 '+event.attempt+'/'+event.max_attempts+' 次尝试：'+event.goal);else if(event.type==='goal_sub_agent')addLoop(event.text);else if(event.type==='goal_progress')addLoop('第 '+event.attempt+' 次尝试过程：'+event.text.slice(0,100));else if(event.type==='goal_result'){addLoop('第 '+event.attempt+' 次尝试'+(event.passed?'验证通过':'验证未通过')+'：'+event.goal+'\\n'+event.answer+(event.feedback?'\\n反馈：'+event.feedback:''));refreshTokenUsage().catch(()=>{})}else if(event.type==='goal_finished')addLoop('目标模式已结束：'+(event.status==='passed'?'目标已完成':event.status==='exhausted'?'已达到执行次数上限，目标未完成':'执行出错')+'（共 '+event.attempt+' 次尝试）',event.status==='passed'?'agent':'error');else if(event.type==='goal_error')addLoop(event.goal+'\\n'+event.error,'error');else if(event.type==='stopped')addLoop('后台任务已停止');else if(event.type==='result')addLoop(event.task+'\\n'+event.answer);else addLoop(event.task+'\\n'+event.error,'error')}loopCursor=data.next}finally{loopRefreshing=false}}
 function renderTokenUsage(data){if(!data)return;const used=Number(data.used_tokens)||0,total=Number(data.total_tokens)||0,ratio=total>0?used/total:0,percent=ratio*100;tokenFill.style.width=Math.min(100,percent)+'%';tokenFill.style.background=ratio>=1?'#f48771':ratio>=Number(data.trigger_tokens||0)/Math.max(total,1)?'#dcdcaa':'#4ecb71';tokenValue.textContent=percent.toFixed(1)+'%';tokenDetail.textContent=used.toLocaleString()+' / '+total.toLocaleString()+' tokens';tokenUsage.setAttribute('aria-valuenow',String(Math.min(100,percent)));tokenUsage.title='压缩触发阈值: '+Number(data.trigger_tokens||0).toLocaleString()+' tokens'}
 async function refreshTokenUsage(){if(!ws.value.trim())return;const res=await fetch('/api/context/usage',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({workspace:ws.value})});const data=await res.json();if(!res.ok)throw new Error(data.error||'Token 使用量读取失败');renderTokenUsage(data)}
 async function openFile(entry){try{const res=await fetch('/api/file/read',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({workspace:ws.value,path:entry.path})});const data=await res.json();if(!res.ok)throw new Error(data.error||'文件读取失败');currentFile=data.path;fileTab.textContent=data.path;code.textContent=data.content}catch(e){add(String(e),'error')}}
@@ -778,7 +795,11 @@ async function send(){
           status.textContent=event.message;
           break;
         }
-        status.textContent=event.message||'执行中…';
+        if(event.source==='sub_agent'){
+          add(event.message||'sub_agent 执行中…','agent');
+        }else{
+          status.textContent=event.message||'执行中…';
+        }
         box.scrollTop=box.scrollHeight;
       }
     }
