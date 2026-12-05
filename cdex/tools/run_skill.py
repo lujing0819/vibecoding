@@ -25,6 +25,7 @@ def create_run_skill_tool(
     tools: Sequence[BaseTool] = (),
     event_dispatcher: EventDispatcher | None = None,
     agent_factory: Callable[..., Any] = create_deep_agent,
+    middleware: Sequence[Any] = (),
 ) -> BaseTool:
     """在一次性子 Agent 中执行技能，主会话只接收结构化结果。"""
 
@@ -55,6 +56,7 @@ def create_run_skill_tool(
             backend=backend,
             response_format=SubagentResult,
             name="cdex-skill-agent",
+            middleware=list(middleware),
         )
         result = stream_sub_agent(
             graph,

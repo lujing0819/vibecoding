@@ -3,11 +3,13 @@
 from cdex.context.compression import AsyncContextCompressionMiddleware
 from cdex.context.code_completion import CodeToolCompletionMiddleware
 from cdex.context.workspace_context import DynamicWorkspaceContextMiddleware
+from cdex.context.approval import ApprovalMiddleware
 from cdex.context.runtime_context import DynamicRuntimeContextMiddleware
 
 __all__ = [
     "AsyncContextCompressionMiddleware",
     "CodeToolCompletionMiddleware",
     "DynamicWorkspaceContextMiddleware",
+    "ApprovalMiddleware",
     "DynamicRuntimeContextMiddleware",
 ]

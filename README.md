@@ -4,7 +4,7 @@
 
 ## 启动
 
-Agent 的文件工具直接读写 `project_root`，代码会正常落盘到项目目录。沙箱暂存目录硬编码为本机 `cdex/sandbox`，并在隔离环境内映射为 `/shared`。每次执行前系统会清空该目录，只复制执行命令中明确点名的现有单个文件；不会复制目录、项目快照或任何未在命令中出现的文件。程序运行产生的文件也只保留在 `cdex/sandbox`。系统优先使用 Docker；Docker 未安装或守护进程未启动时，自动回退到 WSL2 + `bubblewrap`，不会回退到 Windows 宿主机直接执行。两种沙箱都默认禁用外网，并限制内存和进程数。
+Agent 的文件工具直接读写 `project_root`，代码会正常落盘到项目目录。沙箱暂存目录位于用户数据目录 `~/.cdex/sandbox`，并在隔离环境内映射为 `/shared`。每次执行前系统会清空该目录，只复制执行命令中明确点名的现有单个文件；不会复制目录、项目快照或任何未在命令中出现的文件。程序运行产生的文件也只保留在 `~/.cdex/sandbox`。系统优先使用 Docker；Docker 未安装或守护进程未启动时，自动回退到 WSL2 + `bubblewrap`，不会回退到 Windows 宿主机直接执行。两种沙箱都默认禁用外网，并限制内存和进程数。
 
 WSL2 兜底要求默认发行版使用 WSL2，并安装 `bubblewrap`：
 
@@ -47,8 +47,11 @@ cdex --project . "分析这个项目并告诉我入口在哪里"
 网页模式：
 
 ```powershell
-cdex --web
+cdex-web
 ```
+
+Web 与终端是彼此独立的客户端入口；`cdex` 不加载 Web 服务代码。
+原有的 `cdex --web` 仍作为兼容入口保留，并且只在启动 Web 时懒加载相关模块。
 
 定时任务交互循环：
 
@@ -139,3 +142,18 @@ python -m pytest
   "system_prompt": ""
 }
 ```
+
+## 操作批准
+
+Web 模式会自动放行只读工具。删除文件、执行命令、网络访问、安装依赖以及未知外部工具会暂停执行，等待用户在浏览器中“允许一次”或“拒绝”。workspace 内写入默认自动允许，可在项目配置中关闭：
+
+```json
+{
+  "approval": {
+    "auto_approve_workspace_edits": false,
+    "timeout_seconds": 300
+  }
+}
+```
+
+交互式 CLI 会在终端询问是否允许；直接通过 Python 调用引擎且未注入审批提供方时，高风险操作默认拒绝。文件后端始终限制在 workspace 内，不能借助文件工具读取 workspace 外路径。

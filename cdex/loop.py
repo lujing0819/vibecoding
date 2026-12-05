@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field, StrictBool, StrictFloat, StrictInt, Stric
 
 from cdex.config import load_config
 from cdex.engine import AgentEngine, create_agent_engine
+from cdex.approval import ApprovalProvider
 
 
 @dataclass(frozen=True)
@@ -146,7 +147,11 @@ _runtime: tuple[Any, TaskLoop] | None = None
 _runtime_lock = threading.Lock()
 
 
-def start_loop(project_root: str | Path | None = None) -> None:
+def start_loop(
+    project_root: str | Path | None = None,
+    *,
+    approval_provider: ApprovalProvider | None = None,
+) -> None:
     """创建并保留模型与 Engine，供后续输入复用。"""
     global _runtime
     with _runtime_lock:
@@ -160,7 +165,11 @@ def start_loop(project_root: str | Path | None = None) -> None:
             temperature=settings.model.temperature,
             use_responses_api=False,
         )
-        engine = create_agent_engine(config=settings)
+        engine = (
+            create_agent_engine(config=settings, approval_provider=approval_provider)
+            if approval_provider is not None
+            else create_agent_engine(config=settings)
+        )
         _runtime = (model, TaskLoop(engine))
 
 
@@ -200,13 +209,15 @@ def stop_loop() -> None:
 
 
 def main() -> None:
+    from cdex.clients.cli_approval import CliApprovalProvider
+
     parser = argparse.ArgumentParser(description="cdex 定时任务交互循环")
     parser.add_argument("--project", type=Path, default=Path.cwd(), help="Engine 工作区路径")
     args = parser.parse_args()
     try:
         question = input("你> ").strip()
         if question:
-            start_loop(args.project)
+            start_loop(args.project, approval_provider=CliApprovalProvider())
             answer = run_loop(question)
             if answer:
                 print(answer)

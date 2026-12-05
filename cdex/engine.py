@@ -32,11 +32,13 @@ from cdex.config import AgentConfig, ConfigurationError, ensure_project_config, 
 from cdex.events import EventDispatcher
 # ConversationDatabase 负责 SQLite 持久化；中间件负责拦截 LLM 输入与输出。
 from cdex.context import (
+    ApprovalMiddleware,
     AsyncContextCompressionMiddleware,
     CodeToolCompletionMiddleware,
     DynamicWorkspaceContextMiddleware,
     DynamicRuntimeContextMiddleware,
 )
+from cdex.approval import ApprovalProvider, DenyApprovalProvider
 from cdex.memory import ConversationDatabase, ConversationRecordingMiddleware, MemoryScheduler
 # 默认数据库路径指向 ~/.cdex/memory.db。
 from cdex.memory.middleware import DEFAULT_DATABASE_PATH
@@ -76,6 +78,7 @@ class AgentEngine:
         event_dispatcher: EventDispatcher | None = None,
         record_trace: bool = False,
         project_root: Path | None = None,
+        approval_provider: ApprovalProvider | None = None,
     ) -> None:
         """保存执行图，并确定后续多轮调用共同使用的线程 ID。"""
         # 执行图包含模型循环、工具调用、中间件以及会话状态机。
@@ -91,6 +94,7 @@ class AgentEngine:
         self._event_dispatcher = event_dispatcher or EventDispatcher()
         self._record_trace = record_trace
         self._project_root = project_root
+        self._approval_provider = approval_provider
         # 最近一次完整图状态同时作为特殊指令读取上下文的可靠回退。
         self._conversation_messages: list[BaseMessage] = []
 
@@ -102,6 +106,8 @@ class AgentEngine:
             self._mcp_manager.close()
         if self._sandbox is not None:
             self._sandbox.close()
+        if self._approval_provider is not None:
+            self._approval_provider.close()
 
     def context_usage(self) -> dict[str, int | float]:
         """返回当前会话最近一次模型请求的上下文 token 使用情况。"""
@@ -302,6 +308,7 @@ def create_agent_engine(
     record_conversation: bool = True,
     review_mode: bool = False,
     response_format: type | None = None,
+    approval_provider: ApprovalProvider | None = None,
 ) -> AgentEngine:
     """装配模型、提示词、工具、记忆中间件和文件后端，返回可用 Agent。"""
     # 引擎启动时确保 workspace 存在标准项目配置模板；显式 AgentConfig 仍优先。
@@ -323,6 +330,7 @@ def create_agent_engine(
         use_responses_api=False,
     )
     # 固定沙箱目录作为唯一共享目录挂载到 /shared；避免容器直接读写整个项目目录。
+    provider: ApprovalProvider | None = None
     if review_mode:
         backend = ReviewFilesystemBackend(settings.project_root)
         agent_backend = backend
@@ -333,7 +341,12 @@ def create_agent_engine(
         mcp_warnings = ()
     else:
         try:
-            backend = ProjectDockerBackend(project_root=settings.project_root)
+            provider = approval_provider or DenyApprovalProvider()
+            backend = ProjectDockerBackend(
+                project_root=settings.project_root,
+                approval_provider=provider,
+                auto_approve_workspace_edits=settings.approval.auto_approve_workspace_edits,
+            )
         except (DockerError, WslSandboxError) as error:
             raise ConfigurationError(f"沙箱启动失败: {error}") from error
         USER_SKILLS_ROOT.mkdir(parents=True, exist_ok=True)
@@ -390,6 +403,9 @@ def create_agent_engine(
     # 默认调度器按新消息数量和时间间隔决定是否启动独立高频记忆进程。
     scheduler = (memory_scheduler or MemoryScheduler(conversation_database_path)) if record_conversation and not review_mode else None
     event_dispatcher = EventDispatcher()
+    approval_middleware = ApprovalMiddleware(provider) if provider is not None else None
+    if provider is not None:
+        provider.set_event_sink(event_dispatcher.emit)
     # 将所有组件编译成具备 Think → Act → Observe 循环的可执行状态图。
     try:
         # registry 统一创建默认工具、code_tool、调用方工具、MCP 工具和 subagent。
@@ -405,6 +421,7 @@ def create_agent_engine(
             search_transport=search_transport,
             additional_tools=tools,
             mcp_tools=mcp_tools,
+            approval_middleware=approval_middleware,
         )
         #创建主agent
         graph = create_deep_agent(
@@ -430,6 +447,7 @@ def create_agent_engine(
                 ),
             ),
             runtime_context_middleware,
+            *([approval_middleware] if approval_middleware is not None else []),
             workspace_context_middleware,
             code_completion_middleware,
             compression_middleware,
@@ -464,6 +482,7 @@ def create_agent_engine(
         event_dispatcher=event_dispatcher,
         record_trace=record_conversation and not review_mode,
         project_root=settings.project_root,
+        approval_provider=provider,
     )
 
 

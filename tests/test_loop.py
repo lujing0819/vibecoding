@@ -149,7 +149,10 @@ def test_main_reads_once_and_releases_runtime(tmp_path, monkeypatch, capsys):
     questions = iter(["你好"])
     monkeypatch.setattr("builtins.input", lambda prompt: next(questions))
     monkeypatch.setattr("sys.argv", ["loop.py", "--project", str(tmp_path)])
-    monkeypatch.setattr(loop_module, "start_loop", lambda project: calls.append(("start", project)))
+    monkeypatch.setattr(
+        loop_module, "start_loop",
+        lambda project, **kwargs: calls.append(("start", project)),
+    )
     monkeypatch.setattr(loop_module, "run_loop", lambda question: calls.append(("run", question)) or question)
     monkeypatch.setattr(loop_module, "stop_loop", lambda: calls.append(("stop",)))
 

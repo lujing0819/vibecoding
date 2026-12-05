@@ -1,4 +1,8 @@
-from cdex.paths import workspace_data_root
+from cdex.paths import SANDBOX_ROOT, USER_DATA_ROOT, workspace_data_root
+
+
+def test_sandbox_root_lives_under_user_data_root():
+    assert SANDBOX_ROOT == USER_DATA_ROOT / "sandbox"
 
 
 def test_workspace_data_root_distinguishes_same_named_workspaces(tmp_path, monkeypatch):

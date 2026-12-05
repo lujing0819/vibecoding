@@ -4,6 +4,7 @@ from http.client import HTTPConnection
 from types import SimpleNamespace
 
 from cdex import web
+from cdex.approval import ApprovalOperation
 from cdex.goal import GoalReview
 from cdex.loop import GoalTask, RequestClassification
 from cdex.web import WEB_PAGE, WebApplication, WorkspaceRegistry
@@ -60,6 +61,34 @@ def test_web_chat_uses_selected_workspace(tmp_path):
     assert payload["answer"] == "完成: 创建文件"
     assert payload["token_usage"]["usage_ratio"] == 0.025
     assert (tmp_path / "result.txt").read_text(encoding="utf-8") == "创建文件"
+
+
+def test_web_resolves_pending_approval(tmp_path):
+    registry = WorkspaceRegistry(lambda project_root: FakeEngine(project_root))
+    provider = web.WebApprovalProvider()
+    registry._approvals[tmp_path.resolve()] = provider
+    pending = threading.Event()
+    result = []
+
+    def wait_for_approval():
+        pending.set()
+        result.append(provider.request(ApprovalOperation(
+            category="command", title="执行？", detail="pytest", tool="execute",
+        )))
+
+    worker = threading.Thread(target=wait_for_approval)
+    worker.start()
+    pending.wait(1)
+    while not provider.pending():
+        threading.Event().wait(0.01)
+    approval_id = provider.pending()[0]["id"]
+    status, payload = WebApplication(registry).handle_approval_resolve(json.dumps({
+        "workspace": str(tmp_path), "approval_id": approval_id, "approved": True,
+    }).encode())
+    worker.join(1)
+    assert status == 200
+    assert payload == {"resolved": True, "approved": True}
+    assert result == [True]
 
 
 def test_homepage_accepts_empty_query_string(monkeypatch):
@@ -579,6 +608,8 @@ def test_web_page_keeps_javascript_newline_escaped():
     assert "data.output?'\n'+data.output" not in WEB_PAGE
     assert "event.task+'\\n'+event.answer" in WEB_PAGE
     assert "event.task+'\n'+event.answer" not in WEB_PAGE
+    assert "approval.title+'\\n'+approval.detail" in WEB_PAGE
+    assert "approval.title+'\n'+approval.detail" not in WEB_PAGE
 
 
 def test_web_page_routes_all_messages_through_chat_stream():

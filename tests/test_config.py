@@ -139,6 +139,18 @@ def test_goal_attempt_limit_defaults_and_accepts_workspace_override(tmp_path):
     assert load_config(tmp_path, env_path=env_path).goal.max_attempts == 2
 
 
+def test_approval_policy_defaults_and_accepts_workspace_override(tmp_path):
+    env_path = tmp_path / ".env"
+    write_env(env_path, "MODEL=test\nBAILIAN_API_KEY=key\nBAILIAN_BASE_URL=https://example.test/v1\n")
+    assert load_config(tmp_path, env_path=env_path).approval.auto_approve_workspace_edits is True
+    (tmp_path / ".codex.json").write_text(
+        '{"approval":{"auto_approve_workspace_edits":false,"timeout_seconds":12}}', encoding="utf-8"
+    )
+    config = load_config(tmp_path, env_path=env_path)
+    assert config.approval.auto_approve_workspace_edits is False
+    assert config.approval.timeout_seconds == 12
+
+
 @pytest.mark.parametrize("value", [0, -1, 1.5, "5", True])
 def test_goal_attempt_limit_rejects_invalid_values(tmp_path, value):
     import json

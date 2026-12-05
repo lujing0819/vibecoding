@@ -7,10 +7,9 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from cdex.config import ConfigurationError, load_config
+from cdex.config import ConfigurationError
 from cdex.engine import create_agent_engine
-from cdex.mcp import preflight_remote_mcp
-from cdex.web import serve
+from cdex.clients.cli_approval import CliApprovalProvider
 
 
 def main() -> None:
@@ -18,20 +17,21 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Deep Agents 编码助手")
     parser.add_argument("message", nargs="*", help="要交给 Agent 的任务；省略后进入交互模式")
     parser.add_argument("--project", type=Path, default=Path.cwd(), help="Agent 可访问的项目根目录")
-    parser.add_argument("--web", action="store_true", help="启动网页交互模式")
+    parser.add_argument("--web", action="store_true", help="启动 Web 客户端（兼容入口，推荐使用 cdex-web）")
     parser.add_argument("--host", default="127.0.0.1", help="Web 服务监听地址")
     parser.add_argument("--port", type=int, default=8765, help="Web 服务监听端口")
     args = parser.parse_args()
 
     try:
         if args.web:
-            # Web 模式按需创建 workspace Engine，因此先独立校验远程 MCP，
-            # 让 401、URL 或 headers 错误在 cdex --web 启动时立即出现在后端。
-            settings = load_config(args.project)
-            preflight_remote_mcp(settings.mcp)
-            serve(args.host, args.port)
+            from cdex.web_cli import run
+
+            run(project=args.project, host=args.host, port=args.port)
             return
-        engine = create_agent_engine(project_root=args.project)
+        engine = create_agent_engine(
+            project_root=args.project,
+            approval_provider=CliApprovalProvider(),
+        )
         for warning in engine.startup_warnings:
             print(f"提醒: {warning}", file=sys.stderr)
         try:

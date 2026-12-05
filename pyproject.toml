@@ -24,6 +24,7 @@ dev = ["pytest>=9,<10"]
 
 [project.scripts]
 cdex = "cdex.cli:main"
+cdex-web = "cdex.web_cli:main"
 cdex-memory-high = "cdex.memory.worker:main"
 cdex-memory-maintenance = "cdex.memory.maintenance:main"
 cdex-create-skill = "cdex.create_skill:main"

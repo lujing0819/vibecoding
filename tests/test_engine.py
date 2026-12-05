@@ -305,7 +305,7 @@ def test_engine_reports_when_docker_and_wsl_are_unavailable(monkeypatch, tmp_pat
         create_agent_engine(config=config)
 
     assert captured["shared_dir"].name == "sandbox"
-    assert captured["shared_dir"].parent.name == "cdex"
+    assert captured["shared_dir"].parent.name == ".cdex"
 
 
 def test_review_engine_uses_separate_read_only_graph_without_memory(tmp_path, monkeypatch):

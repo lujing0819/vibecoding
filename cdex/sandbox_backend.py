@@ -27,9 +27,10 @@ from deepagents.backends.protocol import (
 from deepagents_docker import DockerError, DockerSandbox
 
 from cdex.wsl_sandbox import WslSandbox, WslSandboxError
+from cdex.approval import ApprovalOperation, ApprovalProvider
+from cdex.paths import SANDBOX_ROOT
 
 
-SANDBOX_ROOT = Path(__file__).resolve().parent / "sandbox"
 DENIED_FILE_NAMES = frozenset({".env"})
 DENIED_FILE_SUFFIXES = frozenset({".key", ".pem", ".p12", ".pfx"})
 
@@ -140,11 +141,15 @@ class ProjectDockerBackend(FilesystemBackend, SandboxBackendProtocol):
         project_root: str | Path,
         *,
         docker: DockerSandbox | None = None,
+        approval_provider: ApprovalProvider | None = None,
+        auto_approve_workspace_edits: bool = True,
     ) -> None:
         """绑定项目根与沙箱暂存目录，并按资源限制创建 Docker 容器。"""
         self.project_root = Path(project_root).resolve()
         self.sandbox_root = SANDBOX_ROOT
         self.sandbox_root.mkdir(parents=True, exist_ok=True)
+        self.approval_provider = approval_provider
+        self.auto_approve_workspace_edits = auto_approve_workspace_edits
         super().__init__(root_dir=self.project_root, virtual_mode=True)
         if docker is not None:
             self._docker = docker
@@ -180,6 +185,11 @@ class ProjectDockerBackend(FilesystemBackend, SandboxBackendProtocol):
         """写入目标内容并维护相关状态。"""
         if _is_container_path(file_path):
             return WriteResult(error="/shared 是容器路径，文件工具不得在项目中创建 shared 目录")
+        if not self.auto_approve_workspace_edits and not self._approve(
+            "workspace_edit", "允许修改 workspace 文件？", file_path, "write_file",
+            {"file_path": file_path},
+        ):
+            return WriteResult(error="用户未批准 workspace 文件修改")
         return super().write(file_path, content)
 
     def edit(
@@ -192,10 +202,32 @@ class ProjectDockerBackend(FilesystemBackend, SandboxBackendProtocol):
         """拒绝伪造的容器路径后，在项目目录内执行字符串替换。"""
         if _is_container_path(file_path):
             return EditResult(error="/shared 是容器路径，文件工具不得访问项目 shared 目录")
+        if not self.auto_approve_workspace_edits and not self._approve(
+            "workspace_edit", "允许修改 workspace 文件？", file_path, "edit_file",
+            {"file_path": file_path},
+        ):
+            return EditResult(error="用户未批准 workspace 文件修改")
         return super().edit(file_path, old_string, new_string, replace_all)
+
+    def delete(self, file_path: str) -> DeleteResult:
+        if not self._approve(
+            "delete", "允许删除 workspace 文件？", file_path, "delete_file",
+            {"file_path": file_path},
+        ):
+            return DeleteResult(error="用户未批准删除文件")
+        return super().delete(file_path)
+
+    async def adelete(self, file_path: str) -> DeleteResult:
+        return await asyncio.to_thread(self.delete, file_path)
 
     def execute(self, command: str, *, timeout: int | None = None) -> ExecuteResponse:
         """执行经过校验的操作并返回结果。"""
+        category = "dependency_install" if re.search(
+            r"(?:^|\s)(?:pip|uv|poetry|npm|pnpm|yarn|cargo)\s+(?:install|add)", command, re.IGNORECASE
+        ) else "command"
+        title = "允许安装依赖？" if category == "dependency_install" else "允许执行命令？"
+        if not self._approve(category, title, command, "execute", {"command": command}):
+            return ExecuteResponse(output="用户未批准执行命令", exit_code=126)
         normalized_command = self._normalize_container_paths(command)
         self.stage_command_files(normalized_command)
         return self._docker.execute(normalized_command, timeout=timeout)
@@ -229,6 +261,14 @@ class ProjectDockerBackend(FilesystemBackend, SandboxBackendProtocol):
     def close(self) -> None:
         """释放当前对象持有的资源。"""
         self._docker.close()
+
+    def _approve(self, category: str, title: str, detail: str, tool: str,
+                 arguments: dict[str, str]) -> bool:
+        if self.approval_provider is None:
+            return True
+        return self.approval_provider.request(ApprovalOperation(
+            category=category, title=title, detail=detail, tool=tool, arguments=arguments,
+        ))
 
     def _clear_sandbox(self) -> None:
         """清空上次命令的暂存文件，保证每次执行只看到本次必要内容。"""

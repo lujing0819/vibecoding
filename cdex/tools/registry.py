@@ -67,6 +67,7 @@ def build_agent_tools(
     search_transport: Transport | None = None,
     additional_tools: Sequence[BaseTool] = (),
     mcp_tools: Sequence[BaseTool] = (),
+    approval_middleware: object | None = None,
 ) -> Sequence[BaseTool]:
     """创建并返回主 Agent 使用的全部非内置工具。
 
@@ -147,10 +148,15 @@ def build_agent_tools(
         *create_skill_installer_tools(),
     ]
     # subagent 使用相同模型/backend/工具，但无法递归创建另一个 subagent。
-    subagent = create_subagent_tool(model, backend, tools=shared_tools, event_dispatcher=event_dispatcher)
+    nested_middleware = (approval_middleware,) if approval_middleware is not None else ()
+    subagent = create_subagent_tool(
+        model, backend, tools=shared_tools, event_dispatcher=event_dispatcher,
+        middleware=nested_middleware,
+    )
     run_skill = create_run_skill_tool(
         model, skill_backend or backend, skill_roots=skill_roots,
         skill_sources=skill_sources, tools=shared_tools, event_dispatcher=event_dispatcher,
+        middleware=nested_middleware,
     )
     # 返回顺序保持稳定，主 Agent可直接使用，无需在 engine.py 识别具体工具。
     return [*shared_tools, subagent, run_skill]

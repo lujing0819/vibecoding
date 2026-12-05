@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import inspect
 import os
 import queue
 import subprocess
@@ -23,6 +24,7 @@ from cdex.engine import AgentEngine, create_agent_engine
 from cdex.goal import GoalReview, GoalRunner
 from cdex.loop import GoalTask, ScheduledTask, StopTask, TaskLoop, parse_request
 from cdex.trace import log_trace_failure, submit_trace
+from cdex.clients.web_approval import WebApprovalProvider
 
 
 class WorkspaceRegistry:
@@ -38,6 +40,18 @@ class WorkspaceRegistry:
         self._task_events: dict[Path, list[dict[str, Any]]] = {}
         self._task_lock = threading.RLock()
         self._goals: dict[Path, GoalRunner] = {}
+        self._approvals: dict[Path, WebApprovalProvider] = {}
+
+    def _create_engine(self, root: Path, **kwargs: Any) -> AgentEngine:
+        parameters = inspect.signature(self._engine_factory).parameters
+        accepts_kwargs = any(value.kind == inspect.Parameter.VAR_KEYWORD for value in parameters.values())
+        if "approval_provider" in parameters or accepts_kwargs:
+            provider = self._approvals.get(root)
+            if provider is None:
+                provider = WebApprovalProvider(timeout_seconds=load_config(root).approval.timeout_seconds)
+                self._approvals[root] = provider
+            kwargs["approval_provider"] = provider
+        return self._engine_factory(project_root=root, **kwargs)
 
     def schedule(
         self,
@@ -116,7 +130,7 @@ class WorkspaceRegistry:
 
                 class FreshTaskEngine:
                     def invoke(self, task: str) -> str:
-                        engine = registry._engine_factory(project_root=root, record_conversation=False)
+                        engine = registry._create_engine(root, record_conversation=False)
                         try:
                             return engine.invoke(task)
                         finally:
@@ -196,7 +210,7 @@ class WorkspaceRegistry:
             if engine is None:
                 if progress_callback is not None:
                     progress_callback({"type": "initializing"})
-                engine = self._engine_factory(project_root=root)
+                engine = self._create_engine(root)
                 self._engines[root] = engine
         with self._execution_lock:
             return engine.invoke(message, progress_callback=progress_callback)
@@ -210,7 +224,7 @@ class WorkspaceRegistry:
         with self._lock:
             engine = self._engines.get(root)
             if engine is None:
-                engine = self._engine_factory(project_root=root)
+                engine = self._create_engine(root)
                 self._engines[root] = engine
         with self._execution_lock:
             if isinstance(engine, AgentEngine):
@@ -232,6 +246,12 @@ class WorkspaceRegistry:
             "usage_ratio": 0.0,
             "trigger_tokens": config.trigger_tokens,
         }
+
+    def resolve_approval(self, workspace: str, approval_id: str, approved: bool) -> bool:
+        root = _validate_workspace(workspace)
+        with self._lock:
+            provider = self._approvals.get(root)
+        return provider.resolve(approval_id, approved) if provider is not None else False
 
     def run_python(self, workspace: str, relative_path: str) -> dict[str, Any]:
         """校验工作区 Python 文件后，在本机子进程中运行并合并标准输出/错误。"""
@@ -275,6 +295,9 @@ class WorkspaceRegistry:
             self._engines.clear()
         for engine in engines:
             engine.close()
+        for provider in self._approvals.values():
+            provider.close()
+        self._approvals.clear()
 
 
 class WebApplication:
@@ -421,6 +444,23 @@ class WebApplication:
         except Exception as error:
             return HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(error)}
 
+    def handle_approval_resolve(self, body: bytes) -> tuple[int, dict[str, Any]]:
+        try:
+            payload = json.loads(body.decode("utf-8"))
+            if not isinstance(payload, dict):
+                raise ValueError("请求体必须是 JSON 对象")
+            workspace = payload.get("workspace")
+            approval_id = payload.get("approval_id")
+            approved = payload.get("approved")
+            if not isinstance(workspace, str) or not isinstance(approval_id, str) or type(approved) is not bool:
+                raise ValueError("workspace、approval_id 和 approved 格式无效")
+            resolved = self.registry.resolve_approval(workspace, approval_id, approved)
+            if not resolved:
+                return HTTPStatus.NOT_FOUND, {"error": "审批单不存在或已处理"}
+            return HTTPStatus.OK, {"resolved": True, "approved": approved}
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as error:
+            return HTTPStatus.BAD_REQUEST, {"error": str(error)}
+
     def handle_workspace_tree(self, body: bytes) -> tuple[int, dict[str, Any]]:
         """处理请求并返回标准响应。"""
         try:
@@ -536,7 +576,7 @@ def serve(host: str = "127.0.0.1", port: int = 8765) -> None:
                 status, payload = application.handle_workspace_select()
                 self._send_json(status, payload)
                 return
-            if self.path not in {"/api/chat", "/api/chat/stream", "/api/loop", "/api/loop/events", "/api/loop/stop", "/api/context/usage", "/api/workspace/tree", "/api/run/python", "/api/file/read", "/api/file/delete"}:
+            if self.path not in {"/api/chat", "/api/chat/stream", "/api/loop", "/api/loop/events", "/api/loop/stop", "/api/context/usage", "/api/workspace/tree", "/api/run/python", "/api/file/read", "/api/file/delete", "/api/approval/resolve"}:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
                 return
             length = int(self.headers.get("Content-Length", "0"))
@@ -563,6 +603,8 @@ def serve(host: str = "127.0.0.1", port: int = 8765) -> None:
                 status, payload = application.handle_file_read(body)
             elif self.path == "/api/file/delete":
                 status, payload = application.handle_file_delete(body)
+            elif self.path == "/api/approval/resolve":
+                status, payload = application.handle_approval_resolve(body)
             else:
                 status, payload = application.handle_chat(body)
             self._send_json(status, payload)
@@ -728,6 +770,7 @@ WEB_PAGE = """<!doctype html>
 :root{color-scheme:dark;--bg:#181818;--panel:#1f1f1f;--line:#303030;--muted:#9da1a6;--blue:#0078d4}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:#ddd;font:13px Segoe UI,system-ui;height:100vh;overflow:hidden}button,input,textarea{font:inherit;color:inherit}header{height:42px;display:flex;align-items:center;gap:8px;padding:6px 10px;background:#181818;border-bottom:1px solid var(--line)}header input{flex:1;min-width:120px;background:#252526;border:1px solid #3c3c3c;border-radius:3px;padding:6px 8px}.token-usage{width:190px;display:grid;grid-template-columns:1fr auto;gap:3px 8px;align-items:center;color:var(--muted);font-size:11px}.token-track{height:4px;background:#343434;overflow:hidden;grid-column:1}.token-fill{display:block;height:100%;width:0;background:#4ecb71;transition:width .2s ease}.token-value{grid-column:2;grid-row:1/3;min-width:42px;text-align:right;color:#ddd;font-variant-numeric:tabular-nums}.token-detail{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}button{border:0;border-radius:3px;background:var(--blue);padding:6px 12px;cursor:pointer}.workbench{height:calc(100vh - 42px);display:grid;grid-template-columns:240px minmax(360px,1fr) 380px}.explorer,.center,.agent-panel{min-width:0;min-height:0;border-right:1px solid var(--line)}.explorer{background:#181818;overflow:auto}.panel-title{height:35px;display:flex;align-items:center;padding:0 12px;color:#bbb;font-size:11px;text-transform:uppercase;border-bottom:1px solid var(--line)}.tree-list{list-style:none;margin:0;padding-left:15px}.tree-list.root{padding-left:4px}.tree-item{position:relative}.entry{width:100%;padding:4px 30px 4px 5px;background:transparent;text-align:left;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.entry:hover{background:#2a2d2e}.tree-icon{display:inline-block;width:18px}.run{position:absolute;right:3px;top:1px;background:transparent;color:#4ecb71;font-size:15px;padding:2px 6px}.run:hover{background:#28382c}.center{display:grid;grid-template-rows:minmax(220px,2fr) minmax(140px,1fr);background:#1e1e1e}.editor,.terminal{min-height:0;display:grid;grid-template-rows:35px 1fr}.editor{border-bottom:1px solid var(--line)}.tab{padding:9px 12px;background:#252526;color:#ccc;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.code,.terminal-output{margin:0;overflow:auto;padding:14px;font:13px/1.55 Consolas,monospace;white-space:pre;color:#d4d4d4}.terminal-output{background:#181818;white-space:pre-wrap}.agent-panel{display:grid;grid-template-rows:35px 1fr auto;background:#181818}.messages{overflow:auto;padding:12px;display:flex;flex-direction:column;gap:10px}.message{padding:10px;border-radius:6px;white-space:pre-wrap;line-height:1.5}.user{background:#25334d}.agent{background:#252526}.error{background:#482327}.chat-form{display:grid;grid-template-columns:1fr auto;gap:8px;padding:10px;border-top:1px solid var(--line)}textarea{min-height:76px;resize:vertical;background:#252526;border:1px solid #3c3c3c;border-radius:4px;padding:8px}@media(max-width:900px){.token-usage{width:130px}.token-detail{display:none}.workbench{grid-template-columns:200px 1fr}.agent-panel{position:fixed;right:0;top:42px;bottom:0;width:360px;box-shadow:-4px 0 16px #0008}}
 .entry{padding-right:58px}.tree-action{position:absolute;top:1px;width:26px;height:24px;background:transparent;padding:0;font-size:15px}.run{right:29px}.delete{right:2px;color:#bbb}.tree-action:hover{background:#343434}.delete:hover{color:#f48771;background:#3b2426}
 .agent-panel{grid-template-rows:35px minmax(0,1fr) 35px minmax(100px,1fr) auto}.loop-messages{border-top:1px solid var(--line)}
+.approval{border:1px solid #d19a39;background:#332a1c}.approval-actions{display:flex;gap:8px;margin-top:10px}.approval-actions .deny{background:#7a3030}
 </style></head><body><header><strong>cdex</strong><input id="workspace" readonly placeholder="请选择 Workspace"><div id="token-usage" class="token-usage" role="progressbar" aria-label="上下文 Token 使用量" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><div class="token-detail" id="token-detail">0 / 50000 tokens</div><div class="token-track"><span id="token-fill" class="token-fill"></span></div><strong id="token-value" class="token-value">0.0%</strong></div><button id="choose" type="button">选择文件夹</button></header><main class="workbench">
 <aside class="explorer"><div class="panel-title">Explorer</div><ul id="tree" class="tree-list root"></ul></aside>
 <section class="center"><div class="editor"><div id="file-tab" class="tab">未打开文件</div><pre id="code" class="code">从左侧资源管理器选择文件</pre></div><div class="terminal"><div class="panel-title">Terminal</div><pre id="terminal" class="terminal-output">等待运行程序…</pre></div></section>
@@ -735,6 +778,7 @@ WEB_PAGE = """<!doctype html>
 </main><script>
 const ws=document.querySelector('#workspace'),msg=document.querySelector('#message'),box=document.querySelector('#messages'),form=document.querySelector('#form'),choose=document.querySelector('#choose'),tree=document.querySelector('#tree'),code=document.querySelector('#code'),fileTab=document.querySelector('#file-tab'),terminal=document.querySelector('#terminal'),tokenUsage=document.querySelector('#token-usage'),tokenFill=document.querySelector('#token-fill'),tokenValue=document.querySelector('#token-value'),tokenDetail=document.querySelector('#token-detail'),agentMode=document.querySelector('#agent-mode');let currentFile='',treeRefreshing=false;ws.value=localStorage.getItem('cdex-workspace')||'';
 function add(text,kind){const el=document.createElement('div');el.className='message '+kind;el.textContent=text;box.append(el);box.scrollTop=box.scrollHeight;return el}
+async function showApproval(approval){const el=add(approval.title+'\\n'+approval.detail,'agent approval'),actions=document.createElement('div');actions.className='approval-actions';const allow=document.createElement('button'),deny=document.createElement('button');allow.textContent='允许一次';deny.textContent='拒绝';deny.className='deny';actions.append(allow,deny);el.append(actions);const decide=async approved=>{allow.disabled=deny.disabled=true;try{const res=await fetch('/api/approval/resolve',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({workspace:ws.value,approval_id:approval.id,approved})});const data=await res.json();if(!res.ok)throw new Error(data.error||'审批失败');actions.replaceChildren(document.createTextNode(approved?'已允许':'已拒绝'))}catch(e){allow.disabled=deny.disabled=false;add(String(e),'error')}};allow.addEventListener('click',()=>decide(true));deny.addEventListener('click',()=>decide(false))}
 const loopBox=document.querySelector('#loop-messages');let loopCursor=0,loopWorkspace='',loopRefreshing=false;
 function addLoop(text,kind='agent'){const el=document.createElement('div');el.className='message '+kind;el.textContent=text;loopBox.append(el);loopBox.scrollTop=loopBox.scrollHeight;return el}
 async function refreshLoopEvents(){if(loopRefreshing)return;const workspace=ws.value.trim();if(!workspace)return;loopRefreshing=true;try{if(workspace!==loopWorkspace){loopWorkspace=workspace;loopCursor=0;loopBox.replaceChildren()}const res=await fetch('/api/loop/events',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({workspace,since:loopCursor})});const data=await res.json();if(!res.ok)throw new Error(data.error||'后台任务读取失败');if(workspace!==ws.value.trim())return;for(const event of data.events){if(event.type==='goal_phase'){addLoop('第 '+event.attempt+' 次尝试：'+(event.phase==='reviewing'?'正在审核结果':'正在执行任务'));continue}if(event.type==='scheduled')addLoop('每 '+event.interval_seconds+' 秒执行：'+event.task);else if(event.type==='goal_started')addLoop('目标已启动：'+event.goal);else if(event.type==='goal_attempt')addLoop('开始第 '+event.attempt+'/'+event.max_attempts+' 次尝试：'+event.goal);else if(event.type==='goal_sub_agent')addLoop(event.text);else if(event.type==='goal_progress')addLoop('第 '+event.attempt+' 次尝试过程：'+event.text.slice(0,100));else if(event.type==='goal_result'){addLoop('第 '+event.attempt+' 次尝试'+(event.passed?'验证通过':'验证未通过')+'：'+event.goal+'\\n'+event.answer+(event.feedback?'\\n反馈：'+event.feedback:''));refreshTokenUsage().catch(()=>{})}else if(event.type==='goal_finished')addLoop('目标模式已结束：'+(event.status==='passed'?'目标已完成':event.status==='exhausted'?'已达到执行次数上限，目标未完成':'执行出错')+'（共 '+event.attempt+' 次尝试）',event.status==='passed'?'agent':'error');else if(event.type==='goal_error')addLoop(event.goal+'\\n'+event.error,'error');else if(event.type==='stopped')addLoop('后台任务已停止');else if(event.type==='result')addLoop(event.task+'\\n'+event.answer);else addLoop(event.task+'\\n'+event.error,'error')}loopCursor=data.next}finally{loopRefreshing=false}}
@@ -781,6 +825,11 @@ async function send(){
           if(event.answer)add(event.answer,'agent');
           add('执行完毕','agent');
           break;
+        }
+        if(event.type==='approval_required'){
+          status.textContent='等待用户批准';
+          showApproval(event.approval);
+          continue;
         }
         if(event.type==='scheduled'||event.type==='goal_started'||event.type==='stopped'){
           finished=true;

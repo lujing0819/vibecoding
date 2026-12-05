@@ -39,6 +39,7 @@ def create_subagent_tool(
     tools: Sequence[BaseTool] = (),
     event_dispatcher: EventDispatcher | None = None,
     agent_factory: Callable[..., Any] = create_deep_agent,
+    middleware: Sequence[Any] = (),
 ) -> BaseTool:
     """创建单层 subagent 工具，并继承主 Agent 除 subagent 外的工具。"""
     graph = agent_factory(
@@ -48,6 +49,7 @@ def create_subagent_tool(
         backend=backend,
         response_format=SubagentResult,
         name="cdex-subagent",
+        middleware=list(middleware),
     )
 
     def run_subagent(input: str) -> str:

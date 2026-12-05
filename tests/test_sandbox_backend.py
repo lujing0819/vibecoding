@@ -3,6 +3,7 @@ from pathlib import Path
 from deepagents.backends.protocol import ExecuteResponse
 
 from cdex.sandbox_backend import ProjectDockerBackend, ReviewFilesystemBackend
+from cdex.approval import DenyApprovalProvider
 from deepagents_docker import DockerError
 
 
@@ -42,6 +43,24 @@ class FakeDocker:
 
     def close(self):
         self.closed = True
+
+
+def test_noninteractive_policy_denies_command_delete_and_optional_edits(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    sandbox = project / "sandbox"
+    project.mkdir()
+    monkeypatch.setattr("cdex.sandbox_backend.SANDBOX_ROOT", sandbox)
+    target = project / "note.txt"
+    target.write_text("original", encoding="utf-8")
+    backend = ProjectDockerBackend(
+        project, docker=FakeDocker(), approval_provider=DenyApprovalProvider(),
+        auto_approve_workspace_edits=False,
+    )
+
+    assert backend.write("/new.txt", "content").error
+    assert backend.delete("/note.txt").error
+    assert backend.execute("pytest").exit_code == 126
+    assert target.is_file()
 
 
 def test_falls_back_to_wsl_when_docker_is_unavailable(tmp_path, monkeypatch):

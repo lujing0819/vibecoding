@@ -1,4 +1,0 @@
-[console_scripts]
-cdex = cdex.cli:main
-cdex-memory-high = cdex.memory.worker:main
-cdex-memory-maintenance = cdex.memory.maintenance:main

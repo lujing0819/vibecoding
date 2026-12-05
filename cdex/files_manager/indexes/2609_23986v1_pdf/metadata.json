@@ -1,6 +1,0 @@
-{
-  "source": "2609.23986v1.pdf",
-  "md5": "862e3a584cb76db142b4494b40adc468",
-  "embedding_model": "qwen3.7-text-embedding-flash",
-  "chunk_count": 43
-}

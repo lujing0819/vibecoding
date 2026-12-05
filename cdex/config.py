@@ -27,6 +27,10 @@ PROJECT_CONFIG_TEMPLATE = {
         "JSON 不支持 // 注释，因此说明文字使用 _comment 字段保存。",
     ],
     "system_prompt": "",
+    "approval": {
+        "auto_approve_workspace_edits": True,
+        "timeout_seconds": 300,
+    },
 }
 
 
@@ -89,6 +93,12 @@ class GoalConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class ApprovalConfig:
+    auto_approve_workspace_edits: bool = True
+    timeout_seconds: float = 300.0
+
+
+@dataclass(frozen=True, slots=True)
 class FileReadConfig:
     """保存 FileReadConfig 对应的不可变配置。"""
     direct_max_tokens: int = 3000
@@ -117,6 +127,7 @@ class AgentConfig:
     mcp: MCPConfig = field(default_factory=MCPConfig)
     task: TaskConfig = field(default_factory=TaskConfig)
     goal: GoalConfig = field(default_factory=GoalConfig)
+    approval: ApprovalConfig = field(default_factory=ApprovalConfig)
     file_read: FileReadConfig = field(default_factory=FileReadConfig)
     context_compression: ContextCompressionConfig = field(
         default_factory=ContextCompressionConfig
@@ -191,6 +202,7 @@ def load_config(
         mcp=_parse_mcp_config(mcp_data, root, mcp_env, mcp_warnings),
         task=_parse_task_config(merged.get("task", {})),
         goal=_parse_goal_config(merged.get("goal", {})),
+        approval=_parse_approval_config(merged.get("approval", {})),
         file_read=_parse_file_read_config(merged.get("file_read", {})),
         context_compression=_parse_context_compression_config(
             merged.get("context_compression", {})
@@ -251,6 +263,17 @@ def _parse_goal_config(value: Any) -> GoalConfig:
     config = GoalConfig(**value)
     if type(config.max_attempts) is not int or config.max_attempts < 1:
         raise ConfigurationError("goal.max_attempts 必须是大于零的整数")
+    return config
+
+
+def _parse_approval_config(value: Any) -> ApprovalConfig:
+    if not isinstance(value, dict):
+        raise ConfigurationError("approval 配置必须是 JSON 对象")
+    config = ApprovalConfig(**value)
+    if type(config.auto_approve_workspace_edits) is not bool:
+        raise ConfigurationError("approval.auto_approve_workspace_edits 必须是布尔值")
+    if config.timeout_seconds <= 0:
+        raise ConfigurationError("approval.timeout_seconds 必须大于零")
     return config
 
 
