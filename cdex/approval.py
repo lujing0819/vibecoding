@@ -22,6 +22,8 @@ class ApprovalProvider(Protocol):
     """由调用引擎的客户端实现具体审批交互。"""
 
     def set_event_sink(self, sink: ApprovalEventSink | None) -> None: ...
+    def begin_request(self) -> None: ...
+    def end_request(self) -> None: ...
     def request(self, operation: ApprovalOperation) -> bool: ...
     def close(self) -> None: ...
 
@@ -30,6 +32,12 @@ class DenyApprovalProvider:
     """无交互提供方：安全地拒绝所有需要批准的操作。"""
 
     def set_event_sink(self, sink: ApprovalEventSink | None) -> None:
+        return
+
+    def begin_request(self) -> None:
+        return
+
+    def end_request(self) -> None:
         return
 
     def request(self, operation: ApprovalOperation) -> bool:

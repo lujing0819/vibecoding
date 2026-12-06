@@ -32,13 +32,24 @@ class WebApprovalProvider:
         self._pending: dict[str, PendingApproval] = {}
         self._lock = threading.RLock()
         self._event_sink: ApprovalEventSink | None = None
+        self._approve_all = False
 
     def set_event_sink(self, sink: ApprovalEventSink | None) -> None:
         self._event_sink = sink
 
+    def begin_request(self) -> None:
+        with self._lock:
+            self._approve_all = False
+
+    def end_request(self) -> None:
+        with self._lock:
+            self._approve_all = False
+
     def request(self, operation: ApprovalOperation) -> bool:
         approval = PendingApproval(f"approval_{uuid4().hex}", operation)
         with self._lock:
+            if self._approve_all:
+                return True
             self._pending[approval.id] = approval
         if self._event_sink is not None:
             self._event_sink({"type": "approval_required", "approval": approval.public()})
@@ -47,13 +58,20 @@ class WebApprovalProvider:
             self._pending.pop(approval.id, None)
         return completed and approval.decision is True
 
-    def resolve(self, approval_id: str, approved: bool) -> bool:
+    def resolve(self, approval_id: str, approved: bool, approve_all: bool = False) -> bool:
         with self._lock:
             approval = self._pending.get(approval_id)
             if approval is None or approval.decision is not None:
                 return False
-            approval.decision = approved
-            approval.event.set()
+            if approved and approve_all:
+                self._approve_all = True
+                approvals = tuple(self._pending.values())
+            else:
+                approvals = (approval,)
+            for pending in approvals:
+                if pending.decision is None:
+                    pending.decision = approved
+                    pending.event.set()
             return True
 
     def pending(self) -> list[dict[str, Any]]:

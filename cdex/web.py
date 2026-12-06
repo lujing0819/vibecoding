@@ -247,11 +247,12 @@ class WorkspaceRegistry:
             "trigger_tokens": config.trigger_tokens,
         }
 
-    def resolve_approval(self, workspace: str, approval_id: str, approved: bool) -> bool:
+    def resolve_approval(self, workspace: str, approval_id: str, approved: bool,
+                         approve_all: bool = False) -> bool:
         root = _validate_workspace(workspace)
         with self._lock:
             provider = self._approvals.get(root)
-        return provider.resolve(approval_id, approved) if provider is not None else False
+        return provider.resolve(approval_id, approved, approve_all) if provider is not None else False
 
     def run_python(self, workspace: str, relative_path: str) -> dict[str, Any]:
         """校验工作区 Python 文件后，在本机子进程中运行并合并标准输出/错误。"""
@@ -452,12 +453,16 @@ class WebApplication:
             workspace = payload.get("workspace")
             approval_id = payload.get("approval_id")
             approved = payload.get("approved")
-            if not isinstance(workspace, str) or not isinstance(approval_id, str) or type(approved) is not bool:
+            approve_all = payload.get("approve_all", False)
+            if (not isinstance(workspace, str) or not isinstance(approval_id, str)
+                    or type(approved) is not bool or type(approve_all) is not bool):
                 raise ValueError("workspace、approval_id 和 approved 格式无效")
-            resolved = self.registry.resolve_approval(workspace, approval_id, approved)
+            resolved = self.registry.resolve_approval(workspace, approval_id, approved, approve_all)
             if not resolved:
                 return HTTPStatus.NOT_FOUND, {"error": "审批单不存在或已处理"}
-            return HTTPStatus.OK, {"resolved": True, "approved": approved}
+            return HTTPStatus.OK, {
+                "resolved": True, "approved": approved, "approve_all": approve_all,
+            }
         except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as error:
             return HTTPStatus.BAD_REQUEST, {"error": str(error)}
 
@@ -778,7 +783,7 @@ WEB_PAGE = """<!doctype html>
 </main><script>
 const ws=document.querySelector('#workspace'),msg=document.querySelector('#message'),box=document.querySelector('#messages'),form=document.querySelector('#form'),choose=document.querySelector('#choose'),tree=document.querySelector('#tree'),code=document.querySelector('#code'),fileTab=document.querySelector('#file-tab'),terminal=document.querySelector('#terminal'),tokenUsage=document.querySelector('#token-usage'),tokenFill=document.querySelector('#token-fill'),tokenValue=document.querySelector('#token-value'),tokenDetail=document.querySelector('#token-detail'),agentMode=document.querySelector('#agent-mode');let currentFile='',treeRefreshing=false;ws.value=localStorage.getItem('cdex-workspace')||'';
 function add(text,kind){const el=document.createElement('div');el.className='message '+kind;el.textContent=text;box.append(el);box.scrollTop=box.scrollHeight;return el}
-async function showApproval(approval){const el=add(approval.title+'\\n'+approval.detail,'agent approval'),actions=document.createElement('div');actions.className='approval-actions';const allow=document.createElement('button'),deny=document.createElement('button');allow.textContent='允许一次';deny.textContent='拒绝';deny.className='deny';actions.append(allow,deny);el.append(actions);const decide=async approved=>{allow.disabled=deny.disabled=true;try{const res=await fetch('/api/approval/resolve',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({workspace:ws.value,approval_id:approval.id,approved})});const data=await res.json();if(!res.ok)throw new Error(data.error||'审批失败');actions.replaceChildren(document.createTextNode(approved?'已允许':'已拒绝'))}catch(e){allow.disabled=deny.disabled=false;add(String(e),'error')}};allow.addEventListener('click',()=>decide(true));deny.addEventListener('click',()=>decide(false))}
+async function showApproval(approval){const el=add(approval.title+'\\n'+approval.detail,'agent approval'),actions=document.createElement('div');actions.className='approval-actions';const allow=document.createElement('button'),allowAll=document.createElement('button'),deny=document.createElement('button');allow.textContent='允许一次';allowAll.textContent='本次全部允许';deny.textContent='拒绝';deny.className='deny';actions.append(allow,allowAll,deny);el.append(actions);const decide=async(approved,approve_all=false)=>{allow.disabled=allowAll.disabled=deny.disabled=true;try{const res=await fetch('/api/approval/resolve',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({workspace:ws.value,approval_id:approval.id,approved,approve_all})});const data=await res.json();if(!res.ok)throw new Error(data.error||'审批失败');actions.replaceChildren(document.createTextNode(approve_all?'本次请求已全部允许':approved?'已允许':'已拒绝'))}catch(e){allow.disabled=allowAll.disabled=deny.disabled=false;add(String(e),'error')}};allow.addEventListener('click',()=>decide(true));allowAll.addEventListener('click',()=>decide(true,true));deny.addEventListener('click',()=>decide(false))}
 const loopBox=document.querySelector('#loop-messages');let loopCursor=0,loopWorkspace='',loopRefreshing=false;
 function addLoop(text,kind='agent'){const el=document.createElement('div');el.className='message '+kind;el.textContent=text;loopBox.append(el);loopBox.scrollTop=loopBox.scrollHeight;return el}
 async function refreshLoopEvents(){if(loopRefreshing)return;const workspace=ws.value.trim();if(!workspace)return;loopRefreshing=true;try{if(workspace!==loopWorkspace){loopWorkspace=workspace;loopCursor=0;loopBox.replaceChildren()}const res=await fetch('/api/loop/events',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({workspace,since:loopCursor})});const data=await res.json();if(!res.ok)throw new Error(data.error||'后台任务读取失败');if(workspace!==ws.value.trim())return;for(const event of data.events){if(event.type==='goal_phase'){addLoop('第 '+event.attempt+' 次尝试：'+(event.phase==='reviewing'?'正在审核结果':'正在执行任务'));continue}if(event.type==='scheduled')addLoop('每 '+event.interval_seconds+' 秒执行：'+event.task);else if(event.type==='goal_started')addLoop('目标已启动：'+event.goal);else if(event.type==='goal_attempt')addLoop('开始第 '+event.attempt+'/'+event.max_attempts+' 次尝试：'+event.goal);else if(event.type==='goal_sub_agent')addLoop(event.text);else if(event.type==='goal_progress')addLoop('第 '+event.attempt+' 次尝试过程：'+event.text.slice(0,100));else if(event.type==='goal_result'){addLoop('第 '+event.attempt+' 次尝试'+(event.passed?'验证通过':'验证未通过')+'：'+event.goal+'\\n'+event.answer+(event.feedback?'\\n反馈：'+event.feedback:''));refreshTokenUsage().catch(()=>{})}else if(event.type==='goal_finished')addLoop('目标模式已结束：'+(event.status==='passed'?'目标已完成':event.status==='exhausted'?'已达到执行次数上限，目标未完成':'执行出错')+'（共 '+event.attempt+' 次尝试）',event.status==='passed'?'agent':'error');else if(event.type==='goal_error')addLoop(event.goal+'\\n'+event.error,'error');else if(event.type==='stopped')addLoop('后台任务已停止');else if(event.type==='result')addLoop(event.task+'\\n'+event.answer);else addLoop(event.task+'\\n'+event.error,'error')}loopCursor=data.next}finally{loopRefreshing=false}}

@@ -136,11 +136,17 @@ class AgentEngine:
             return command_result
         user_message_id = f"usr_{uuid4().hex}"
         payload = {"messages": [HumanMessage(content=message, id=user_message_id)]}
-        with self._event_dispatcher.bind(progress_callback):
-            if hasattr(self._graph, "stream"):
-                result = self._invoke_with_progress(payload, progress_callback)
-            else:
-                result = self._graph.invoke(payload, config=self._run_config())
+        if self._approval_provider is not None:
+            self._approval_provider.begin_request()
+        try:
+            with self._event_dispatcher.bind(progress_callback):
+                if hasattr(self._graph, "stream"):
+                    result = self._invoke_with_progress(payload, progress_callback)
+                else:
+                    result = self._graph.invoke(payload, config=self._run_config())
+        finally:
+            if self._approval_provider is not None:
+                self._approval_provider.end_request()
         # 图返回完整消息状态；对应用层只暴露最后一条可读的 AI 文本。
         self._conversation_messages = list(result.get("messages", []))
         answer = _last_text(result.get("messages", []))
@@ -227,8 +233,14 @@ class AgentEngine:
         # stream 返回图执行过程中的多个状态快照，而不是只返回最终状态。
         completed = False
         user_message_id = f"usr_{uuid4().hex}"
-        with self._event_dispatcher.bind(progress_callback):
-            yield from self._stream_messages(message, user_message_id)
+        if self._approval_provider is not None:
+            self._approval_provider.begin_request()
+        try:
+            with self._event_dispatcher.bind(progress_callback):
+                yield from self._stream_messages(message, user_message_id)
+        finally:
+            if self._approval_provider is not None:
+                self._approval_provider.end_request()
         completed = True
         self._finish_trace(message, _last_text(self._conversation_messages), self._conversation_messages,
                            user_message_id, trace_sink)

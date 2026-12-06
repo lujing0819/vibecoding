@@ -87,7 +87,7 @@ def test_web_resolves_pending_approval(tmp_path):
     }).encode())
     worker.join(1)
     assert status == 200
-    assert payload == {"resolved": True, "approved": True}
+    assert payload == {"resolved": True, "approved": True, "approve_all": False}
     assert result == [True]
 
 
@@ -610,6 +610,7 @@ def test_web_page_keeps_javascript_newline_escaped():
     assert "event.task+'\n'+event.answer" not in WEB_PAGE
     assert "approval.title+'\\n'+approval.detail" in WEB_PAGE
     assert "approval.title+'\n'+approval.detail" not in WEB_PAGE
+    assert "本次全部允许" in WEB_PAGE
 
 
 def test_web_page_routes_all_messages_through_chat_stream():

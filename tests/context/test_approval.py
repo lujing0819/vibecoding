@@ -41,3 +41,23 @@ def test_interactive_approval_unblocks_waiting_operation():
     assert provider.resolve(provider.pending()[0]["id"], True)
     worker.join(1)
     assert result == [True]
+
+
+def test_approve_all_allows_remaining_operations_until_request_ends():
+    provider = WebApprovalProvider(timeout_seconds=1)
+    provider.begin_request()
+    result = []
+    worker = threading.Thread(target=lambda: result.append(provider.request(ApprovalOperation(
+        category="command", title="execute?", detail="pytest", tool="execute",
+    ))))
+    worker.start()
+    while not provider.pending():
+        threading.Event().wait(0.01)
+    assert provider.resolve(provider.pending()[0]["id"], True, approve_all=True)
+    worker.join(1)
+    assert result == [True]
+    assert provider.request(ApprovalOperation(
+        category="network", title="network?", detail="search", tool="web_search",
+    )) is True
+    provider.end_request()
+    assert provider._approve_all is False
