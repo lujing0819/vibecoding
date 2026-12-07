@@ -103,6 +103,15 @@ Agent 技能分别放在包内 `cdex/skills/`、`~/.cdex/rsi_skills/` 和用户�
 
 运行 `cdex-create-skill` 会直接读取 `~/.cdex/trace/`，并将技能写入
 `~/.cdex/rsi_skills/<name>/SKILL.md`；主函数不接受路径或预览参数。
+写入新 trace 后也会在后台自动检查提炼间隔，并在到期时启动独立进程，
+不等待技能生成。可在 `~/.cdex/config.json` 中配置距离上次启动的间隔（秒）：
+
+```json
+{"create_skill": {"interval_seconds": 86400}}
+```
+
+默认间隔为 24 小时；设为 `0` 可关闭自动提炼。启动时间记录在
+`~/.cdex/create_skill_scheduler.json`，运行输出保存在 `~/.cdex/create_skill.log`。
 生成器只向模型提供脱敏后的任务摘要、工具名称及参数名、调用顺序和成败状态，
 不提供搜索结果或读取的文档内容。已处理 trace 的哈希记录在输出目录的
 `.create_skiil_state.json`，重复运行会跳过；现有技能不会被覆盖。

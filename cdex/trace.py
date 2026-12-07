@@ -13,6 +13,7 @@ from uuid import uuid4
 from langchain_core.messages import BaseMessage
 
 from cdex.paths import TRACE_ROOT
+from cdex.skill_scheduler import schedule_create_skill
 
 
 _logger = logging.getLogger(__name__)
@@ -32,6 +33,8 @@ def _write_trace(root: Path, trace: dict[str, Any]) -> Path:
     try:
         temporary.write_text(json.dumps(trace, ensure_ascii=False, indent=2, default=_json_value), encoding="utf-8")
         temporary.replace(target)
+        if root == TRACE_ROOT:
+            schedule_create_skill()
     except Exception:
         temporary.unlink(missing_ok=True)
         raise
