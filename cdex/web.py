@@ -132,7 +132,16 @@ class WorkspaceRegistry:
                     def invoke(self, task: str) -> str:
                         engine = registry._create_engine(root, record_conversation=False)
                         try:
-                            return engine.invoke(task)
+                            registry._record_task_progress(root, task, {
+                                "type": "scheduled_started",
+                                "text": "开始执行",
+                            })
+                            return engine.invoke(
+                                task,
+                                progress_callback=lambda event: registry._record_task_progress(
+                                    root, task, event,
+                                ),
+                            )
                         finally:
                             engine.close()
 
@@ -192,6 +201,15 @@ class WorkspaceRegistry:
             self._task_events.setdefault(root, []).append({
                 "type": "error" if error is not None else "result",
                 "task": task.task, "answer": answer, "error": str(error) if error is not None else None,
+                "time": time.time(),
+            })
+
+    def _record_task_progress(self, root: Path, task: str, event: dict[str, Any]) -> None:
+        with self._task_lock:
+            self._task_events.setdefault(root, []).append({
+                "type": "scheduled_progress",
+                "task": task,
+                "text": _web_progress_message(event),
                 "time": time.time(),
             })
 
@@ -786,7 +804,7 @@ function add(text,kind){const el=document.createElement('div');el.className='mes
 async function showApproval(approval){const el=add(approval.title+'\\n'+approval.detail,'agent approval'),actions=document.createElement('div');actions.className='approval-actions';const allow=document.createElement('button'),allowAll=document.createElement('button'),deny=document.createElement('button');allow.textContent='允许一次';allowAll.textContent='本次全部允许';deny.textContent='拒绝';deny.className='deny';actions.append(allow,allowAll,deny);el.append(actions);const decide=async(approved,approve_all=false)=>{allow.disabled=allowAll.disabled=deny.disabled=true;try{const res=await fetch('/api/approval/resolve',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({workspace:ws.value,approval_id:approval.id,approved,approve_all})});const data=await res.json();if(!res.ok)throw new Error(data.error||'审批失败');actions.replaceChildren(document.createTextNode(approve_all?'本次请求已全部允许':approved?'已允许':'已拒绝'))}catch(e){allow.disabled=allowAll.disabled=deny.disabled=false;add(String(e),'error')}};allow.addEventListener('click',()=>decide(true));allowAll.addEventListener('click',()=>decide(true,true));deny.addEventListener('click',()=>decide(false))}
 const loopBox=document.querySelector('#loop-messages');let loopCursor=0,loopWorkspace='',loopRefreshing=false;
 function addLoop(text,kind='agent'){const el=document.createElement('div');el.className='message '+kind;el.textContent=text;loopBox.append(el);loopBox.scrollTop=loopBox.scrollHeight;return el}
-async function refreshLoopEvents(){if(loopRefreshing)return;const workspace=ws.value.trim();if(!workspace)return;loopRefreshing=true;try{if(workspace!==loopWorkspace){loopWorkspace=workspace;loopCursor=0;loopBox.replaceChildren()}const res=await fetch('/api/loop/events',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({workspace,since:loopCursor})});const data=await res.json();if(!res.ok)throw new Error(data.error||'后台任务读取失败');if(workspace!==ws.value.trim())return;for(const event of data.events){if(event.type==='goal_phase'){addLoop('第 '+event.attempt+' 次尝试：'+(event.phase==='reviewing'?'正在审核结果':'正在执行任务'));continue}if(event.type==='scheduled')addLoop('每 '+event.interval_seconds+' 秒执行：'+event.task);else if(event.type==='goal_started')addLoop('目标已启动：'+event.goal);else if(event.type==='goal_attempt')addLoop('开始第 '+event.attempt+'/'+event.max_attempts+' 次尝试：'+event.goal);else if(event.type==='goal_sub_agent')addLoop(event.text);else if(event.type==='goal_progress')addLoop('第 '+event.attempt+' 次尝试过程：'+event.text.slice(0,100));else if(event.type==='goal_result'){addLoop('第 '+event.attempt+' 次尝试'+(event.passed?'验证通过':'验证未通过')+'：'+event.goal+'\\n'+event.answer+(event.feedback?'\\n反馈：'+event.feedback:''));refreshTokenUsage().catch(()=>{})}else if(event.type==='goal_finished')addLoop('目标模式已结束：'+(event.status==='passed'?'目标已完成':event.status==='exhausted'?'已达到执行次数上限，目标未完成':'执行出错')+'（共 '+event.attempt+' 次尝试）',event.status==='passed'?'agent':'error');else if(event.type==='goal_error')addLoop(event.goal+'\\n'+event.error,'error');else if(event.type==='stopped')addLoop('后台任务已停止');else if(event.type==='result')addLoop(event.task+'\\n'+event.answer);else addLoop(event.task+'\\n'+event.error,'error')}loopCursor=data.next}finally{loopRefreshing=false}}
+async function refreshLoopEvents(){if(loopRefreshing)return;const workspace=ws.value.trim();if(!workspace)return;loopRefreshing=true;try{if(workspace!==loopWorkspace){loopWorkspace=workspace;loopCursor=0;loopBox.replaceChildren()}const res=await fetch('/api/loop/events',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({workspace,since:loopCursor})});const data=await res.json();if(!res.ok)throw new Error(data.error||'后台任务读取失败');if(workspace!==ws.value.trim())return;for(const event of data.events){if(event.type==='goal_phase'){addLoop('第 '+event.attempt+' 次尝试：'+(event.phase==='reviewing'?'正在审核结果':'正在执行任务'));continue}if(event.type==='scheduled')addLoop('每 '+event.interval_seconds+' 秒执行：'+event.task);else if(event.type==='scheduled_progress')addLoop(event.task+'：'+(event.text||'执行中'));else if(event.type==='goal_started')addLoop('目标已启动：'+event.goal);else if(event.type==='goal_attempt')addLoop('开始第 '+event.attempt+'/'+event.max_attempts+' 次尝试：'+event.goal);else if(event.type==='goal_sub_agent')addLoop(event.text||'子任务执行中');else if(event.type==='goal_progress')addLoop('第 '+event.attempt+' 次尝试过程：'+(event.text||'执行中').slice(0,100));else if(event.type==='goal_result'){addLoop('第 '+event.attempt+' 次尝试'+(event.passed?'验证通过':'验证未通过')+'：'+event.goal+'\\n'+(event.answer||'')+(event.feedback?'\\n反馈：'+event.feedback:''));refreshTokenUsage().catch(()=>{})}else if(event.type==='goal_finished')addLoop('目标模式已结束：'+(event.status==='passed'?'目标已完成':event.status==='exhausted'?'已达到执行次数上限，目标未完成':'执行出错')+'（共 '+event.attempt+' 次尝试）',event.status==='passed'?'agent':'error');else if(event.type==='goal_error')addLoop((event.goal||'目标任务')+'\\n'+(event.error||'执行失败'),'error');else if(event.type==='stopped')addLoop('后台任务已停止');else if(event.type==='result')addLoop(event.task+'\\n'+(event.answer||'任务已完成'));else if(event.type==='error')addLoop(event.task+'\\n'+(event.error||'执行失败'),'error');else addLoop((event.task?event.task+'：':'')+(event.text||event.message||'后台任务状态已更新'))}loopCursor=data.next}finally{loopRefreshing=false}}
 function renderTokenUsage(data){if(!data)return;const used=Number(data.used_tokens)||0,total=Number(data.total_tokens)||0,ratio=total>0?used/total:0,percent=ratio*100;tokenFill.style.width=Math.min(100,percent)+'%';tokenFill.style.background=ratio>=1?'#f48771':ratio>=Number(data.trigger_tokens||0)/Math.max(total,1)?'#dcdcaa':'#4ecb71';tokenValue.textContent=percent.toFixed(1)+'%';tokenDetail.textContent=used.toLocaleString()+' / '+total.toLocaleString()+' tokens';tokenUsage.setAttribute('aria-valuenow',String(Math.min(100,percent)));tokenUsage.title='压缩触发阈值: '+Number(data.trigger_tokens||0).toLocaleString()+' tokens'}
 async function refreshTokenUsage(){if(!ws.value.trim())return;const res=await fetch('/api/context/usage',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({workspace:ws.value})});const data=await res.json();if(!res.ok)throw new Error(data.error||'Token 使用量读取失败');renderTokenUsage(data)}
 async function openFile(entry){try{const res=await fetch('/api/file/read',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({workspace:ws.value,path:entry.path})});const data=await res.json();if(!res.ok)throw new Error(data.error||'文件读取失败');currentFile=data.path;fileTab.textContent=data.path;code.textContent=data.content}catch(e){add(String(e),'error')}}

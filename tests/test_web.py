@@ -134,6 +134,7 @@ def test_loop_runs_in_fresh_sessions_without_blocking_chat(tmp_path, monkeypatch
         def invoke(self, message, progress_callback=None):
             self.calls.append(message)
             if not self.record_conversation:
+                progress_callback({"type": "agent", "text": "正在检查"})
                 scheduled_calls.append(self)
                 completed.set()
             return f"完成: {message}"
@@ -169,7 +170,12 @@ def test_loop_runs_in_fresh_sessions_without_blocking_chat(tmp_path, monkeypatch
         assert created[0].record_conversation is True
         assert scheduled_calls[0].record_conversation is False
         assert scheduled_calls[0].calls == ["检查"]
-        assert registry.task_events(str(tmp_path))["events"][-1]["answer"] == "完成: 检查"
+        events = registry.task_events(str(tmp_path))["events"]
+        assert [event["type"] for event in events[-3:]] == [
+            "scheduled_progress", "scheduled_progress", "result",
+        ]
+        assert events[-2]["text"] == "Agent 正在整理结果"
+        assert events[-1]["answer"] == "完成: 检查"
     finally:
         registry.close()
 
@@ -606,8 +612,8 @@ def test_windows_workspace_selector_uses_sta_dialog(monkeypatch, tmp_path):
 def test_web_page_keeps_javascript_newline_escaped():
     assert "data.output?'\\n'+data.output" in WEB_PAGE
     assert "data.output?'\n'+data.output" not in WEB_PAGE
-    assert "event.task+'\\n'+event.answer" in WEB_PAGE
-    assert "event.task+'\n'+event.answer" not in WEB_PAGE
+    assert "event.task+'\\n'+(event.answer||'任务已完成')" in WEB_PAGE
+    assert "event.task+'\n'+(event.answer||'任务已完成')" not in WEB_PAGE
     assert "approval.title+'\\n'+approval.detail" in WEB_PAGE
     assert "approval.title+'\n'+approval.detail" not in WEB_PAGE
     assert "本次全部允许" in WEB_PAGE
@@ -619,8 +625,10 @@ def test_web_page_routes_all_messages_through_chat_stream():
     assert "event.type==='scheduled'||event.type==='goal_started'||event.type==='stopped'" in WEB_PAGE
     assert "agentMode.textContent={goal:'目标模式',loop:'定时模式',normal:'普通模式'" in WEB_PAGE
     assert "else if(event.type==='goal_attempt')addLoop('开始第 '+event.attempt+'/'+event.max_attempts+' 次尝试：'" in WEB_PAGE
+    assert "else if(event.type==='scheduled_progress')addLoop(event.task+'：'+(event.text||'执行中'))" in WEB_PAGE
+    assert "event.text||event.message||'后台任务状态已更新'" in WEB_PAGE
     assert "else if(event.type==='goal_finished')addLoop('目标模式已结束：'" in WEB_PAGE
-    assert "else if(event.type==='goal_progress')addLoop('第 '+event.attempt+' 次尝试过程：'+event.text.slice(0,100))" in WEB_PAGE
+    assert "else if(event.type==='goal_progress')addLoop('第 '+event.attempt+' 次尝试过程：'+(event.text||'执行中').slice(0,100))" in WEB_PAGE
     assert "if(event.type==='goal_phase'){addLoop('第 '+event.attempt+' 次尝试：'" in WEB_PAGE
     assert "refreshLoopEvents().catch(e=>add(String(e),'error'))" in WEB_PAGE
     assert "await refreshLoopEvents()" not in WEB_PAGE
