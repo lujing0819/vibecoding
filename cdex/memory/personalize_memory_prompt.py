@@ -59,6 +59,51 @@ def _read_state() -> dict:
     return state if isinstance(state, dict) else {}
 
 
+def _turns_from_messages(
+    connection: sqlite3.Connection, last_turn_id: int
+) -> list[tuple[int, str, str]]:
+    """Reconstruct complete user/assistant turns from the canonical message tables."""
+    tables = {
+        row[0]
+        for row in connection.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'"
+        )
+    }
+    if not {"message", "part"}.issubset(tables):
+        return []
+
+    rows = connection.execute(
+        """
+        SELECT m.time_created, m.data, p.data
+        FROM message AS m
+        JOIN part AS p ON p.message_id = m.id
+        WHERE m.time_created > ?
+        ORDER BY m.time_created, p.time_created
+        """,
+        (last_turn_id,),
+    ).fetchall()
+    messages: list[tuple[int, str, str]] = []
+    for time_created, message_data, part_data in rows:
+        try:
+            role = json.loads(message_data).get("role")
+            part = json.loads(part_data)
+        except (TypeError, ValueError):
+            continue
+        text = part.get("text") if part.get("type") == "text" else None
+        if role in {"user", "assistant"} and isinstance(text, str) and text.strip():
+            messages.append((int(time_created), role, text.strip()))
+
+    turns: list[tuple[int, str, str]] = []
+    question: str | None = None
+    for cursor, role, text in messages:
+        if role == "user":
+            question = text
+        elif question is not None:
+            turns.append((cursor, question, text))
+            question = None
+    return turns
+
+
 def _new_turns(last_turn_id: int) -> tuple[int, list[tuple[int, str, str]]]:
     if not MEMORY_DATABASE_PATH.is_file():
         return 0, []
@@ -67,7 +112,10 @@ def _new_turns(last_turn_id: int) -> tuple[int, list[tuple[int, str, str]]]:
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='completed_turn'"
         ).fetchone()
         if not exists:
-            return 0, []
+            turns = _turns_from_messages(connection, last_turn_id)
+            if len(turns) < TURN_INTERVAL:
+                return len(turns), []
+            return len(turns), turns[-TURN_INTERVAL:]
         count = connection.execute(
             "SELECT COUNT(*) FROM completed_turn WHERE id > ?", (last_turn_id,)
         ).fetchone()[0]
