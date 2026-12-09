@@ -32,6 +32,9 @@ cdex-create-skill = "cdex.create_skill:main"
 [tool.setuptools.packages.find]
 include = ["cdex*"]
 
+[tool.setuptools.package-data]
+"cdex.memory" = ["extract_memory_info.md", "build_memory_wiki_graph.md"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 

@@ -1,48 +1,42 @@
-from langchain_core.messages import HumanMessage
+import os
+import time
 
-from cdex.memory import ConversationDatabase, MemoryScheduler
-from cdex.memory.job_lock import acquire_job_lock, release_job_lock
-
-
-def add_messages(path, count):
-    database = ConversationDatabase(path, session_id="ses_test")
-    database.record_messages(
-        [HumanMessage(content=f"message {index}", id=f"user-{index}") for index in range(count)],
-        direction="llm_input",
-    )
+from cdex.memory import MemoryScheduler
+from cdex.memory.job_lock import acquire_job_lock, job_is_running, release_job_lock
 
 
-def test_scheduler_does_not_trigger_below_threshold(tmp_path):
-    database_path = tmp_path / "memory.db"
-    add_messages(database_path, 9)
+def test_scheduler_starts_after_each_completed_turn(tmp_path):
     scheduler = MemoryScheduler(
-        database_path,
-        state_path=tmp_path / "scheduler.json",
         log_path=tmp_path / "worker.log",
-        message_threshold=10,
-    )
-    launched = []
-    scheduler._launch_worker = lambda: launched.append(True)
-
-    assert scheduler.notify() is False
-    assert launched == []
-
-
-def test_scheduler_triggers_at_message_threshold(tmp_path):
-    database_path = tmp_path / "memory.db"
-    add_messages(database_path, 10)
-    scheduler = MemoryScheduler(
-        database_path,
-        state_path=tmp_path / "scheduler.json",
-        log_path=tmp_path / "worker.log",
-        message_threshold=10,
+        lock_path=tmp_path / ".memory_jobs.lock",
     )
     launched = []
     scheduler._launch_worker = lambda: launched.append(True)
 
     assert scheduler.notify() is True
+    assert scheduler.notify() is True
+    assert launched == [True, True]
+
+
+def test_scheduler_skips_running_memory_job(tmp_path):
+    lock_path = tmp_path / ".memory_jobs.lock"
+    scheduler = MemoryScheduler(
+        log_path=tmp_path / "worker.log",
+        lock_path=lock_path,
+    )
+    launched = []
+    scheduler._launch_worker = lambda: launched.append(True)
+
+    descriptor = acquire_job_lock(lock_path)
+    assert descriptor is not None
+    try:
+        assert scheduler.notify() is False
+        assert launched == []
+    finally:
+        release_job_lock(descriptor, lock_path)
+
+    assert scheduler.notify() is True
     assert launched == [True]
-    assert (tmp_path / "scheduler.json").exists()
 
 
 def test_memory_jobs_share_process_lock(tmp_path):
@@ -54,3 +48,17 @@ def test_memory_jobs_share_process_lock(tmp_path):
 
     release_job_lock(descriptor, lock_path)
     assert not lock_path.exists()
+
+
+def test_memory_job_lock_waits_for_pid_write(tmp_path):
+    lock_path = tmp_path / ".memory_jobs.lock"
+    lock_path.touch()
+
+    assert job_is_running(lock_path)
+    assert acquire_job_lock(lock_path) is None
+
+    old_time = time.time() - 10
+    os.utime(lock_path, (old_time, old_time))
+    descriptor = acquire_job_lock(lock_path)
+    assert descriptor is not None
+    release_job_lock(descriptor, lock_path)

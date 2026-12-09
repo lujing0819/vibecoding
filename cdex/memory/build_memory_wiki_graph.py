@@ -15,7 +15,7 @@ from cdex.memory.environment import load_memory_env
 from cdex.paths import MEMORY_ROOT, USER_DATA_ROOT
 
 ROOT = USER_DATA_ROOT
-PROMPT_PATH = MEMORY_ROOT / "prompts" / "build_memory_wiki_graph.md"
+PROMPT_PATH = Path(__file__).with_name("build_memory_wiki_graph.md")
 SOURCE_DIR = MEMORY_ROOT / "notes"
 DEFAULT_OUTPUT_DIR = MEMORY_ROOT / "graph"
 MEMORY_PROMPT_PATH = MEMORY_ROOT / "memory_prompt.md"

@@ -71,6 +71,7 @@ class AgentEngine:
         graph: Any,
         thread_id: str | None = None,
         memory_scheduler: MemoryScheduler | None = None,
+        conversation_database: ConversationDatabase | None = None,
         startup_warnings: Sequence[str] = (),
         mcp_manager: MCPManager | None = None,
         sandbox: ProjectDockerBackend | None = None,
@@ -87,6 +88,7 @@ class AgentEngine:
         self.thread_id = thread_id or uuid4().hex
         # 调度器只在一轮回答完成后检查阈值，不参与模型和工具执行循环。
         self._memory_scheduler = memory_scheduler
+        self._conversation_database = conversation_database
         self.startup_warnings = tuple(startup_warnings)
         self._mcp_manager = mcp_manager
         self._sandbox = sandbox
@@ -153,6 +155,8 @@ class AgentEngine:
         if trace_enabled:
             self._finish_trace(message, answer, list(result.get("messages", [])), user_message_id, trace_sink)
         # 先得到完整回答，再异步通知记忆 Worker，避免增加本轮响应延迟。
+        if self._conversation_database is not None:
+            self._conversation_database.record_completed_turn(message, answer)
         if self._memory_scheduler is not None:
             self._memory_scheduler.notify()
         return answer
@@ -244,6 +248,8 @@ class AgentEngine:
         completed = True
         self._finish_trace(message, _last_text(self._conversation_messages), self._conversation_messages,
                            user_message_id, trace_sink)
+        if self._conversation_database is not None:
+            self._conversation_database.record_completed_turn(message, _last_text(self._conversation_messages))
         # 只有流被完整消费后才视为本轮成功结束，提前取消时不触发记忆生成。
         if completed and self._memory_scheduler is not None:
             self._memory_scheduler.notify()
@@ -400,10 +406,13 @@ def create_agent_engine(
     # 在编译图之前创建线程 ID，使数据库 session_id 与 LangGraph thread_id 对齐。
     thread_id = uuid4().hex
     # 中间件会记录每次送入 LLM 的 user/tool 文本和 LLM 生成的 assistant 文本。
+    conversation_database = (
+        ConversationDatabase(conversation_database_path, session_id=f"ses_cdex_{thread_id}")
+        if record_conversation and not review_mode else None
+    )
     recording_middleware = (
-        ConversationRecordingMiddleware(
-            ConversationDatabase(conversation_database_path, session_id=f"ses_cdex_{thread_id}")
-        ) if record_conversation and not review_mode else None
+        ConversationRecordingMiddleware(conversation_database)
+        if conversation_database is not None else None
     )
     compression_middleware = None if review_mode else AsyncContextCompressionMiddleware(
         model,
@@ -412,8 +421,8 @@ def create_agent_engine(
     code_completion_middleware = CodeToolCompletionMiddleware() if not review_mode else None
     workspace_context_middleware = DynamicWorkspaceContextMiddleware(settings.project_root) if not review_mode else None
     runtime_context_middleware = DynamicRuntimeContextMiddleware(settings.project_root) if not review_mode else None
-    # 默认调度器按新消息数量和时间间隔决定是否启动独立高频记忆进程。
-    scheduler = (memory_scheduler or MemoryScheduler(conversation_database_path)) if record_conversation and not review_mode else None
+    # 每轮完整回答后尝试启动独立记忆进程，已有任务运行时跳过。
+    scheduler = (memory_scheduler or MemoryScheduler()) if record_conversation and not review_mode else None
     event_dispatcher = EventDispatcher()
     approval_middleware = ApprovalMiddleware(provider) if provider is not None else None
     if provider is not None:
@@ -487,6 +496,7 @@ def create_agent_engine(
         graph,
         thread_id=thread_id,
         memory_scheduler=scheduler,
+        conversation_database=conversation_database,
         startup_warnings=mcp_warnings,
         mcp_manager=mcp_manager,
         sandbox=backend if not review_mode else None,

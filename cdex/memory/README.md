@@ -22,17 +22,28 @@ MODEL=your-model-name
 
 ## 一、频繁调用
 
-高频任务负责持续读取新对话、生成碎片记忆并更新 Wiki 网络。Agent 每轮成功回答后会通知
-`MemoryScheduler`；累计 10 条未处理消息，或距离上次触发超过 15 分钟时，它会启动独立后台
-Worker，并严格按照以下顺序执行：
+高频任务负责读取新对话、生成碎片记忆并更新 Wiki 网络。Agent 每轮完整回答后会通知
+`MemoryScheduler`；没有正在运行的记忆任务时，它会启动独立后台 Worker，并严格按照以下顺序执行：
 
 ```text
+personalize_memory_prompt.py（每 10 轮完整问答更新一次）
+        ↓
 generate_memory.py
         ↓
 build_memory_wiki_graph.py
+        ↓（距离上次维护至少 1 小时，且 Notes 或 Graph 有变化）
+audit_memory_graph.py
+        ↓
+merge_memory_graph.py
 ```
 
 ### 1. 生成碎片记忆
+
+个性化提示词保存在 `~/.cdex/personalized_memory_prompt.md`，首次运行会创建基础版本。
+每完成 10 轮用户与 Agent 的完整问答，Worker 使用最近 10 轮交互和
+`~/.cdex/prompts/user/` 中的个性化提示词更新该文件。它只补充近期行为习惯、
+记忆筛选标准和重要性权重；生成 Notes 时与项目的 `extract_memory_info.md` 拼接使用。
+更新进度保存在 `~/.cdex/personalized_memory_prompt_state.json`。更新失败时继续使用上一版。
 
 ```powershell
 python generate_memory.py
@@ -41,7 +52,7 @@ python generate_memory.py
 该脚本会：
 
 - 从 `memory.db` 读取新的用户、工具和助手文本；
-- 使用 `prompts/extract_memory_info.md` 提取长期记忆；
+- 使用 `cdex/memory/extract_memory_info.md` 提取长期记忆；
 - 将记忆写入 `memory/notes`；
 - 在 `memory/state.json` 记录数据库读取终点；
 - 再次运行时只读取终点之后的新数据。
@@ -70,25 +81,18 @@ python build_memory_wiki_graph.py --batch-size 50
 
 如果待处理 Notes 超过单次批量，需要重复运行该脚本，直到输出中的 `pending_count` 为 `0`。
 
-### 推荐调用频次
-
-可以根据对话增长速度设置定时任务：
-
-| 使用强度 | 建议频次 |
-|---|---|
-| 对话更新频繁 | 每 10 至 30 分钟 |
-| 日常使用 | 每 1 小时 |
-| 更新较少 | 每天 1 至 2 次 |
-
 一般无需手工执行。需要立即处理所有新增对话时运行：
 
 ```powershell
 cdex-memory-high
 ```
 
-Worker 使用锁文件避免重复运行；只有记忆提取成功后才执行 Wiki 更新，并循环构建直到
-`pending_count` 为 `0`。高频与低频任务共用跨进程锁，避免同时修改 Graph。运行日志保存在
-`memory/worker.log`。
+调度器会检查跨进程锁，已有任务运行时跳过；Worker 自身也会获取同一把锁，避免并发启动时
+同时处理记忆。只有记忆提取成功后才执行 Wiki 更新，并循环构建直到
+`pending_count` 为 `0`。每次 Worker 完成高频处理后，只有距离上次维护至少 1 小时且
+`notes/*.md` 或 `graph/*.md` 的文件名或内容发生变化，才依次执行 `audit_memory_graph.py` 和
+`merge_memory_graph.py`。维护后的内容指纹与执行时间保存在 `memory/maintenance_state.json`；
+两者共用跨进程锁，避免同时修改 Graph。运行日志保存在 `memory/worker.log`。
 
 ## 二、非频繁调用
 

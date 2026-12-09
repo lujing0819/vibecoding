@@ -3,12 +3,18 @@
 from __future__ import annotations
 
 import os
+import time
 from pathlib import Path
 
 from cdex.paths import MEMORY_ROOT
 
 
 DEFAULT_JOB_LOCK = MEMORY_ROOT / ".memory_jobs.lock"
+
+
+def job_is_running(path: Path = DEFAULT_JOB_LOCK) -> bool:
+    """检查是否已有记忆任务持有进程锁。"""
+    return _owner_is_running(path)
 
 
 def acquire_job_lock(path: Path = DEFAULT_JOB_LOCK) -> int | None:
@@ -37,7 +43,12 @@ def _owner_is_running(path: Path) -> bool:
     try:
         process_id = int(path.read_text(encoding="ascii"))
         os.kill(process_id, 0)
-    except (OSError, ValueError):
+    except ValueError:
+        try:
+            return time.time() - path.stat().st_mtime < 5
+        except OSError:
+            return False
+    except OSError:
         return False
     return True
 

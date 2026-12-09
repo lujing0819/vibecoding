@@ -17,6 +17,8 @@ TRACE_ROOT = USER_DATA_ROOT / "trace"
 SANDBOX_ROOT = USER_DATA_ROOT / "sandbox"
 MEMORY_DATABASE_PATH = USER_DATA_ROOT / "memory.db"
 MEMORY_PROMPT_PATH = MEMORY_ROOT / "memory_prompt.md"
+PERSONALIZED_MEMORY_PROMPT_PATH = USER_DATA_ROOT / "personalized_memory_prompt.md"
+PERSONALIZED_MEMORY_STATE_PATH = USER_DATA_ROOT / "personalized_memory_prompt_state.json"
 WORKSPACE_ROOT = USER_DATA_ROOT / "workspace"
 
 

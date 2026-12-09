@@ -109,6 +109,23 @@ def test_engine_invokes_graph_and_returns_last_ai_message():
     assert scheduler.notifications == 1
 
 
+def test_engine_records_only_completed_answer():
+    class FakeDatabase:
+        def __init__(self):
+            self.turns = []
+
+        def record_completed_turn(self, question, answer):
+            self.turns.append((question, answer))
+
+    database = FakeDatabase()
+    engine = AgentEngine(
+        FakeGraph(), thread_id="thread-1", conversation_database=database,
+    )
+
+    assert engine.invoke("你好") == "可以开始。"
+    assert database.turns == [("你好", "可以开始。")]
+
+
 def test_engine_does_not_print_progress(capsys):
     scheduler = FakeScheduler()
     engine = AgentEngine(FakeStreamingGraph(), memory_scheduler=scheduler)

@@ -16,11 +16,11 @@ from langchain_openai import ChatOpenAI
 from pydantic import BaseModel, Field
 
 from cdex.memory.environment import load_memory_env
-from cdex.paths import MEMORY_DATABASE_PATH, MEMORY_ROOT, USER_DATA_ROOT
+from cdex.paths import MEMORY_DATABASE_PATH, MEMORY_ROOT, PERSONALIZED_MEMORY_PROMPT_PATH, USER_DATA_ROOT
 
 ROOT = USER_DATA_ROOT
 DB_PATH = MEMORY_DATABASE_PATH
-PROMPT_PATH = MEMORY_ROOT / "prompts" / "extract_memory_info.md"
+PROMPT_PATH = Path(__file__).with_name("extract_memory_info.md")
 NOTES_DIR = MEMORY_ROOT / "notes"
 STATE_PATH = MEMORY_ROOT / "state.json"
 BATCH_SIZE = 20
@@ -166,6 +166,10 @@ def main() -> int:
         return 0
 
     prompt_template = PROMPT_PATH.read_text(encoding="utf-8-sig")
+    if PERSONALIZED_MEMORY_PROMPT_PATH.is_file():
+        personalized = PERSONALIZED_MEMORY_PROMPT_PATH.read_text(encoding="utf-8-sig").strip()
+        if personalized:
+            prompt_template += "\n\n## 用户近期记忆选择补充规则\n\n" + personalized
     extractor = ChatOpenAI(model=model, api_key=api_key, base_url=base_url, temperature=0.1).with_structured_output(MemoryExtraction)
     for start in range(0, len(rows), BATCH_SIZE):
         batch = rows[start : start + BATCH_SIZE]

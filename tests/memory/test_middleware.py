@@ -79,3 +79,14 @@ def test_middleware_records_request_and_response(tmp_path):
         ("user", "hello"),
         ("assistant", "world"),
     ]
+
+
+def test_database_records_completed_turns(tmp_path):
+    path = tmp_path / "memory.db"
+    database = ConversationDatabase(path, session_id="ses_test")
+    database.record_completed_turn("question", "answer")
+
+    with sqlite3.connect(path) as connection:
+        assert connection.execute(
+            "SELECT question, answer FROM completed_turn"
+        ).fetchone() == ("question", "answer")

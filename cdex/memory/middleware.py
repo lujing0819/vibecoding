@@ -85,6 +85,14 @@ class ConversationDatabase:
                 )
                 next_time += 1
 
+    def record_completed_turn(self, question: str, answer: str) -> None:
+        """只在 Agent 完成一轮输出后保存问答，供个性化提示词计数。"""
+        with self._lock, self._connect() as connection:
+            connection.execute(
+                "INSERT INTO completed_turn(session_id, question, answer, time_created) VALUES (?, ?, ?, ?)",
+                (self.session_id, question, answer, int(time.time_ns() // 1_000_000)),
+            )
+
     def _initialize(self) -> None:
         """实现 initialize 对应的内部处理逻辑。"""
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -109,6 +117,13 @@ class ConversationDatabase:
                 CREATE INDEX IF NOT EXISTS cdex_part_message_id_idx ON part(message_id);
                 CREATE TABLE IF NOT EXISTS cdex_ingested_message (
                     fingerprint TEXT PRIMARY KEY
+                );
+                CREATE TABLE IF NOT EXISTS completed_turn (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    session_id TEXT NOT NULL,
+                    question TEXT NOT NULL,
+                    answer TEXT NOT NULL,
+                    time_created INTEGER NOT NULL
                 );
                 """
             )
