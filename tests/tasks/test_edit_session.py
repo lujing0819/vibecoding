@@ -58,3 +58,19 @@ def test_rollback_reports_external_side_effects(tmp_path):
 
     assert response["detail"]["external_side_effects"] is True
     assert response["detail"]["external_commands"] == ["npm install"]
+
+
+def test_delete_is_restored_and_rollback_preserves_external_edits(tmp_path):
+    target = tmp_path / "one.txt"
+    target.write_text("before", encoding="utf-8")
+    session = EditSession(tmp_path, tmp_path / ".cdex/tasks/task-1", "task-1", ["one.txt"])
+    assert session.delete_file("one.txt")["status"] == "ok"
+    assert not target.exists()
+    assert session.rollback()["status"] == "ok"
+    assert target.read_text(encoding="utf-8") == "before"
+
+    second = EditSession(tmp_path, tmp_path / ".cdex/tasks/task-2", "task-2", ["one.txt"])
+    second.write_text("one.txt", "agent")
+    target.write_text("user", encoding="utf-8")
+    assert second.rollback()["reason"] == "partial_rollback"
+    assert target.read_text(encoding="utf-8") == "user"

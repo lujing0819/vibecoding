@@ -16,7 +16,7 @@ from uuid import uuid4
 from deepagents import create_deep_agent
 from deepagents.backends import CompositeBackend
 from deepagents.middleware.skills import SkillsMiddleware
-# DockerSandbox 将 Deep Agents 的文件工具绑定到项目目录，并在 Docker 容器内执行命令。
+# ProjectBackend 将 Deep Agents 的文件工具绑定到项目目录，并在 Docker/WSL 中执行命令。
 from deepagents_docker import DockerError
 # AIMessage、HumanMessage 是 LangChain 标准消息类型；BaseMessage 用于通用消息处理。
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
@@ -47,7 +47,7 @@ from cdex.paths import MEMORY_PROMPT_PATH, RSI_SKILLS_ROOT, SYSTEM_SKILLS_ROOT, 
 # PromptLoader 负责确定性拼装 system、user 和 memory 多层提示词。
 from cdex.prompts import PromptLoader
 from cdex.prompts.loader import WORKSPACE_PROMPT_BOUNDARY, WORKSPACE_PROMPT_END_BOUNDARY
-from cdex.sandbox_backend import ProjectDockerBackend, ReviewFilesystemBackend, SkillIndexBackend
+from cdex.sandbox_backend import ProjectBackend, ProjectDockerBackend, ReviewFilesystemBackend, SkillIndexBackend
 from cdex.wsl_sandbox import WslSandboxError
 # build_agent_tools 是 cdex/tools 的唯一装配入口，返回主 Agent 的完整工具列表。
 from cdex.tools import build_agent_tools
@@ -74,7 +74,7 @@ class AgentEngine:
         conversation_database: ConversationDatabase | None = None,
         startup_warnings: Sequence[str] = (),
         mcp_manager: MCPManager | None = None,
-        sandbox: ProjectDockerBackend | None = None,
+        sandbox: ProjectBackend | None = None,
         compression_middleware: AsyncContextCompressionMiddleware | None = None,
         event_dispatcher: EventDispatcher | None = None,
         record_trace: bool = False,
@@ -129,36 +129,67 @@ class AgentEngine:
         trace_sink: Callable[[dict[str, Any]], None] | None = None,
         trace_enabled: bool = True,
     ) -> str:
-        """同步执行一轮 Agent，并返回最后一条 AI 文本消息。"""
-        # 空消息没有可执行语义，提前拒绝可避免无意义的模型调用与费用。
+        """同步执行一轮 Agent，并返回最后一条 AI 文本消息。
+
+        message 是本轮用户输入；progress_callback 接收执行进度；trace_sink 接收完整追踪；
+        trace_enabled 控制本轮是否记录追踪。
+        """
+        # 去掉首尾空白后没有内容的输入不进入模型，也不会创建任务。
         if not message.strip():
             raise ValueError("message 不能为空")
+        # 优先处理 /clear、/compress 等本地指令，避免把它们交给 Agent。
         command_result = self._run_special_command(message)
+        # 本地指令已有结果时直接返回，不启动普通对话流程。
         if command_result is not None:
             return command_result
+        # 为本轮请求登记任务上下文；真正的 TaskManager 会在首次改文件时创建。
+        if self._sandbox is not None and hasattr(self._sandbox, "begin_task"):
+            # 组合线程 ID 与随机 ID，保证同一会话的不同任务各有独立记录。
+            self._sandbox.begin_task(message, f"{self.thread_id}-{uuid4().hex}")
+        # 给本轮用户消息分配唯一 ID，供数据库去重和 trace 定位。
         user_message_id = f"usr_{uuid4().hex}"
+        # 把用户输入包装为图执行器要求的消息状态。
         payload = {"messages": [HumanMessage(content=message, id=user_message_id)]}
+        # 开始本轮审批作用域，让工具请求只使用本轮的批准结果。
         if self._approval_provider is not None:
             self._approval_provider.begin_request()
+        # 默认视为未完成；图抛错时 finally 会据此触发编辑事务回滚。
+        completed = False
         try:
+            # 在图执行期间绑定进度回调，使工具事件能返回给调用方。
             with self._event_dispatcher.bind(progress_callback):
+                # 支持流事件的图通过辅助方法收集进度和最终状态。
                 if hasattr(self._graph, "stream"):
                     result = self._invoke_with_progress(payload, progress_callback)
+                # 仅支持同步调用的图直接执行并读取结果。
                 else:
                     result = self._graph.invoke(payload, config=self._run_config())
+            # 只有图正常返回才标记完成；异常不会把部分修改当作成功。
+            completed = True
         finally:
+            # 无论图成功或失败，都关闭本轮审批作用域。
             if self._approval_provider is not None:
                 self._approval_provider.end_request()
-        # 图返回完整消息状态；对应用层只暴露最后一条可读的 AI 文本。
+            # 完成时提交文件事务，失败时尝试回滚已记录的修改。
+            if self._sandbox is not None and hasattr(self._sandbox, "finish_task"):
+                task_result = self._sandbox.finish_task(success=completed)
+                # 图虽已成功，但任务提交失败时不能继续返回成功答案。
+                if completed and task_result is not None and task_result["status"] != "ok":
+                    raise RuntimeError(f"任务提交失败：{task_result['reason']}")
+        # 保存图返回的完整消息列表，供后续轮次和上下文处理使用。
         self._conversation_messages = list(result.get("messages", []))
+        # 从完整消息中选出最后一条可读的 AI 文本作为本轮回答。
         answer = _last_text(result.get("messages", []))
+        # 调用方允许时，记录本轮输入、输出及模型和工具事件。
         if trace_enabled:
             self._finish_trace(message, answer, list(result.get("messages", [])), user_message_id, trace_sink)
-        # 先得到完整回答，再异步通知记忆 Worker，避免增加本轮响应延迟。
+        # 仅把完整问答写入计数表，避免把中间模型调用误算为多轮。
         if self._conversation_database is not None:
             self._conversation_database.record_completed_turn(message, answer)
+        # 回答已生成后再通知后台记忆调度器，不让记忆生成阻塞模型执行。
         if self._memory_scheduler is not None:
             self._memory_scheduler.notify()
+        # 向 CLI、Web 或其他调用方返回最终文本。
         return answer
 
     def invoke_structured(self, message: str) -> Any:
@@ -234,6 +265,8 @@ class AgentEngine:
         if command_result is not None:
             yield command_result
             return
+        if self._sandbox is not None and hasattr(self._sandbox, "begin_task"):
+            self._sandbox.begin_task(message, f"{self.thread_id}-{uuid4().hex}")
         # stream 返回图执行过程中的多个状态快照，而不是只返回最终状态。
         completed = False
         user_message_id = f"usr_{uuid4().hex}"
@@ -242,10 +275,14 @@ class AgentEngine:
         try:
             with self._event_dispatcher.bind(progress_callback):
                 yield from self._stream_messages(message, user_message_id)
+            completed = True
         finally:
             if self._approval_provider is not None:
                 self._approval_provider.end_request()
-        completed = True
+            if self._sandbox is not None and hasattr(self._sandbox, "finish_task"):
+                task_result = self._sandbox.finish_task(success=completed)
+                if completed and task_result is not None and task_result["status"] != "ok":
+                    raise RuntimeError(f"任务提交失败：{task_result['reason']}")
         self._finish_trace(message, _last_text(self._conversation_messages), self._conversation_messages,
                            user_message_id, trace_sink)
         if self._conversation_database is not None:
@@ -360,6 +397,7 @@ def create_agent_engine(
     else:
         try:
             provider = approval_provider or DenyApprovalProvider()
+            # 使用兼容名称调用项目后端，便于旧集成继续替换该实现。
             backend = ProjectDockerBackend(
                 project_root=settings.project_root,
                 approval_provider=provider,

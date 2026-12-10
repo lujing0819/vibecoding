@@ -199,3 +199,37 @@ def test_execute_preserves_shell_operators_while_normalizing_shared_path(tmp_pat
     backend.execute("python /shared/app.py && echo done")
 
     assert docker.commands == [("python app.py && echo done", None)]
+
+
+def test_task_tracks_edit_delete_and_upload(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    project.mkdir()
+    monkeypatch.setattr("cdex.sandbox_backend.SANDBOX_ROOT", tmp_path / "sandbox")
+    (project / "edit.txt").write_text("before", encoding="utf-8")
+    (project / "delete.txt").write_text("remove", encoding="utf-8")
+    backend = ProjectDockerBackend(project, docker=FakeDocker())
+    backend.begin_task("修改项目文件", "session-edit")
+
+    assert backend.edit("/edit.txt", "before", "after").error is None
+    assert backend.delete("/delete.txt").error is None
+    assert backend.upload_files([("/upload.bin", b"data")])[0].error is None
+    assert backend.finish_task(success=True)["status"] == "ok"
+    assert backend.last_task_manager.record.changed_files == ["edit.txt", "delete.txt", "upload.bin"]
+    assert (project / "edit.txt").read_text(encoding="utf-8") == "after"
+    assert not (project / "delete.txt").exists()
+    assert (project / "upload.bin").read_bytes() == b"data"
+
+
+def test_task_cancel_restores_deletion_and_created_file(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    project.mkdir()
+    monkeypatch.setattr("cdex.sandbox_backend.SANDBOX_ROOT", tmp_path / "sandbox")
+    (project / "old.txt").write_text("original", encoding="utf-8")
+    backend = ProjectDockerBackend(project, docker=FakeDocker())
+    backend.begin_task("尝试修改", "session-cancel")
+
+    assert backend.delete("/old.txt").error is None
+    assert backend.write("/new.txt", "new").error is None
+    assert backend.finish_task(success=False)["status"] == "ok"
+    assert (project / "old.txt").read_text(encoding="utf-8") == "original"
+    assert not (project / "new.txt").exists()

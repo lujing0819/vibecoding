@@ -19,7 +19,7 @@ READ_ONLY_TOOLS = frozenset({
     "lsp_document_symbols", "lsp_workspace_symbols", "lsp_call_hierarchy",
 })
 # 这些工具虽然可能修改文件或执行代码，但需要结合具体文件路径、命令内容和
-# workspace 配置判断风险；它们由 ProjectDockerBackend 做细粒度审批和沙箱隔离，
+# workspace 配置判断风险；它们由 ProjectBackend 做细粒度审批和沙箱隔离，
 # 此处直接放行可以避免同一次操作在中间件和 backend 两层重复弹窗。
 WORKSPACE_EDIT_TOOLS = frozenset({"write_file", "edit_file", "code_tool", "local_execute"})
 # 明确访问外部网络的工具必须在执行前取得用户许可。

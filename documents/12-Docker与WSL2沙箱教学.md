@@ -11,7 +11,7 @@ Agent 一方面需要修改真实项目文件，另一方面又需要运行代�
 | `read_file`、`write_file`、`edit_file`、`delete_file` | `project_root` | 是，文件工具直接操作工作区 |
 | `code_tool` / backend `execute()` | Docker 或 WSL2 沙箱 | 否，命令只看到暂存副本 |
 
-换句话说，`ProjectDockerBackend` 不是“把整个项目放进容器”，而是一座桥：文件工具连接真实工作区，命令执行连接隔离沙箱。
+换句话说，`ProjectBackend` 不是“把整个项目放进容器”，而是一座桥：文件工具连接真实工作区，命令执行连接隔离沙箱。
 
 ```text
 用户请求
@@ -33,7 +33,7 @@ Agent ──文件工具──────────────► project_ro
 
 ## 2. 两种沙箱如何选择
 
-`ProjectDockerBackend` 初始化时按固定顺序选择执行器：
+`ProjectBackend` 初始化时按固定顺序选择执行器：
 
 1. 尝试创建 `DockerSandbox`。
 2. Docker 抛出 `DockerError` 时，尝试创建 `WslSandbox`。
@@ -196,7 +196,7 @@ wsl -u root -- apt-get install -y bubblewrap
 
 ```text
 create_agent_engine()
-  └─ ProjectDockerBackend(...)
+  └─ ProjectBackend(...)
        ├─ DockerSandbox(...)
        └─ DockerError → WslSandbox(...)
 

@@ -105,6 +105,24 @@ class TaskManager:
         self._save()
         return result("ok", detail={"session_id": self.edit_session.session_id})
 
+    def register_file(self, path: str, *, creating: bool = False) -> dict:
+        """执行中发现新文件时，将其加入计划和当前编辑事务。"""
+        if self.record.state is not TaskState.EXECUTING or self.edit_session is None:
+            return result("failed", reason="edit_session_missing")
+        try:
+            relative = self.edit_session._relative(path)
+        except ValueError as error:
+            return result("denied", reason="path_outside_project", detail={"error": str(error)})
+        plan = self.load_plan()
+        if plan is None:
+            return result("failed", reason="plan_missing")
+        if relative not in plan.files_to_change and relative not in plan.files_to_create:
+            (plan.files_to_create if creating else plan.files_to_change).append(relative)
+            _atomic_json(self._task_dir() / "plan.json", plan.to_dict())
+            (self._task_dir() / "plan.md").write_text(_render_plan(plan), encoding="utf-8")
+        self.edit_session.allowed_files.add(relative)
+        return result("ok", detail={"path": relative})
+
     def mark_verifying(self) -> dict:
         """实现 mark_verifying 对应的内部处理逻辑。"""
         return self.transition(TaskState.VERIFYING, reason="edits_finished")
@@ -117,14 +135,17 @@ class TaskManager:
             return self.transition(TaskState.FAILED, reason=reason)
         return self.transition(TaskState.EXECUTING, reason=reason)
 
-    def complete(self) -> dict:
+    def complete(self, *, verified: bool = True) -> dict:
         """实现 complete 对应的内部处理逻辑。"""
         if self.edit_session is None:
             return result("failed", reason="edit_session_missing")
         committed = self.edit_session.commit()
         if committed["status"] != "ok":
             return committed
-        transitioned = self.transition(TaskState.COMPLETED, reason="verification_passed")
+        transitioned = self.transition(
+            TaskState.COMPLETED,
+            reason="verification_passed" if verified else "agent_finished_unverified",
+        )
         if transitioned["status"] == "ok":
             self.record.active_edit_session = ""
             self.record.changed_files = list(self.edit_session.entries)

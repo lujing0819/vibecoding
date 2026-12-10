@@ -126,6 +126,51 @@ def test_engine_records_only_completed_answer():
     assert database.turns == [("你好", "可以开始。")]
 
 
+def test_engine_tracks_multi_file_edits_and_rolls_back_failed_request(tmp_path, monkeypatch):
+    from cdex.sandbox_backend import ProjectDockerBackend
+    from deepagents.backends.protocol import ExecuteResponse
+    from cdex.tasks import TaskState
+
+    class FakeDocker:
+        id = "fake"
+
+        def close(self):
+            pass
+
+        def execute(self, command, *, timeout=None):
+            return ExecuteResponse(output="ok", exit_code=0)
+
+    class WritingGraph:
+        def __init__(self, backend, fail=False):
+            self.backend = backend
+            self.fail = fail
+
+        def invoke(self, payload, config):
+            assert self.backend.write("/one.txt", "updated").error is None
+            assert self.backend.write("/two.txt", "created").error is None
+            if self.fail:
+                raise RuntimeError("model failed")
+            return {"messages": [payload["messages"][0], AIMessage(content="done")]}
+
+    monkeypatch.setattr("cdex.sandbox_backend.SANDBOX_ROOT", tmp_path / "sandbox")
+    (tmp_path / "one.txt").write_text("original", encoding="utf-8")
+    backend = ProjectDockerBackend(tmp_path, docker=FakeDocker())
+    engine = AgentEngine(WritingGraph(backend), sandbox=backend, thread_id="task-test")
+
+    assert engine.invoke("修改两个文件") == "done"
+    assert backend.last_task_manager.record.state is TaskState.COMPLETED
+    assert backend.last_task_manager.record.changed_files == ["one.txt", "two.txt"]
+    assert backend.last_task_manager.load_plan().files_to_create == ["two.txt"]
+    assert (tmp_path / "one.txt").read_text(encoding="utf-8") == "updated"
+
+    engine._graph = WritingGraph(backend, fail=True)
+    with pytest.raises(RuntimeError, match="model failed"):
+        engine.invoke("再修改两个文件")
+    assert backend.last_task_manager.record.state is TaskState.CANCELLED
+    assert (tmp_path / "one.txt").read_text(encoding="utf-8") == "updated"
+    assert (tmp_path / "two.txt").read_text(encoding="utf-8") == "created"
+
+
 def test_engine_does_not_print_progress(capsys):
     scheduler = FakeScheduler()
     engine = AgentEngine(FakeStreamingGraph(), memory_scheduler=scheduler)

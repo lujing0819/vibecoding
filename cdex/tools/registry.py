@@ -49,7 +49,7 @@ DEEPAGENTS_BUILTIN_TOOLS: tuple[str, ...] = (
     "glob",
     # 在项目文本中执行全文检索。
     "grep",
-    # 通过 ProjectDockerBackend 在 Docker 沙箱执行命令。
+    # 通过 ProjectBackend 在 Docker/WSL 沙箱执行命令。
     "execute",
 )
 
