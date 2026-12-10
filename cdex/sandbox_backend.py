@@ -773,8 +773,6 @@ class ProjectBackend(FilesystemBackend, SandboxBackendProtocol):
         return tuple(sources)
 
 
-# 保留旧名称，兼容外部调用方和已有集成代码。
-ProjectDockerBackend = ProjectBackend
 
 
 # 判断文件工具路径是否错误使用容器共享目录。
