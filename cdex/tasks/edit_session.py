@@ -61,6 +61,8 @@ class EditSession:
         # 使用传入编号，未传入时生成唯一编号。
         self.session_id = session_id or f"edit_{uuid4().hex}"
         # 将允许修改的文件统一转换为项目相对路径。
+        # 例：project_root=C:\\work\\demo、files_to_change=["/src/app.py"] 时，
+        # allowed_files 会保存为 {"src/app.py"}。
         self.allowed_files = {self._relative(path) for path in files_to_change}
         # 保存撤销栈的最大长度。
         self.undo_stack_size = undo_stack_size
@@ -323,9 +325,12 @@ class EditSession:
     def _relative(self, path: str) -> str:
         """实现 relative 对应的内部处理逻辑。"""
         # 将输入路径解析为绝对规范路径。
+        # 例：project_root=C:\\work\\demo、path="src/app.py" 时，candidate 为
+        # C:\\work\\demo\\src\\app.py；path="../secret.txt" 会被解析到项目外并拒绝。
         candidate = (self.project_root / path).resolve()
         try:
             # 返回相对于项目根目录的正斜杠路径。
+            # 上例会得到 "src/app.py"，这样 Windows 和 Linux 的比较结果一致。
             return candidate.relative_to(self.project_root).as_posix()
         except ValueError as error:
             # 将越界路径转换为明确的中文异常。

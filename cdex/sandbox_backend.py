@@ -377,8 +377,11 @@ class ProjectBackend(FilesystemBackend, SandboxBackendProtocol):
     def _task_edit_session(self, file_path: str):
         """首次写入时创建快速任务，后续写入动态加入文件计划。"""
         # 用父类路径校验解析目标工作区文件。
+        # 例：project_root=C:\\work\demo、file_path="/src/app.py" 时，
+        # target 会变成 C:\\work\\demo\\src\\app.py；这里只允许项目目录内的路径。
         target = self._resolve_path(file_path)
         # 转换为任务计划中的工作区相对路径。
+        # 上例会得到 relative="src/app.py"，供 EditSession 和 allowed_files 统一比较。
         relative = target.relative_to(self.project_root).as_posix()
         # 读取本轮已建立的任务管理器。
         manager = self._task_manager
@@ -638,8 +641,11 @@ class ProjectBackend(FilesystemBackend, SandboxBackendProtocol):
                 # 继续检查下一个命令参数。
                 continue
             # 取得源文件相对于项目根的路径。
+            # 例：源文件 C:\\work\\demo\\src\\app.py 会得到 relative=src/app.py。
             relative = source.relative_to(self.project_root)
             # 构造沙箱暂存目标路径。
+            # 例：sandbox_root=C:\\Users\\me\\.cdex\\sandbox 时，目标为
+            # C:\\Users\\me\\.cdex\\sandbox\\src\\app.py，而不是项目原文件。
             target = self.sandbox_root / relative
             # 确保目标父目录存在。
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -705,8 +711,10 @@ class ProjectBackend(FilesystemBackend, SandboxBackendProtocol):
             # 跳过此参数。
             return None
         # 兼容 /shared/ 开头的容器路径。
+        # 例：token="/shared/src/app.py" 会先变成 relative_token="src/app.py"。
         relative_token = _shared_relative_path(token) or token
         # 解析为规范绝对路径，以便做边界检查。
+        # 若项目根为 C:\\work\\demo，最终 candidate 为 C:\\work\\demo\\src\\app.py。
         candidate = (self.project_root / relative_token).resolve()
         # 阻止环境配置、私钥和证书文件进入沙箱。
         if candidate.name in DENIED_FILE_NAMES or candidate.suffix.lower() in DENIED_FILE_SUFFIXES:
@@ -731,6 +739,8 @@ class ProjectBackend(FilesystemBackend, SandboxBackendProtocol):
             # 提示使用 /shared 或工作区相对路径。
             raise ValueError("沙箱项目根目录是 /shared，不存在 /workspace；请使用项目相对路径")
         # 去掉 /shared 前缀，让沙箱从共享目录定位文件。
+        # 例："python /shared/src/app.py" 会转换成 "python src/app.py"；
+        # 沙箱的工作目录就是共享目录，因此命令仍能访问刚才暂存的文件。
         return re.sub(r"(?<!\w)/shared/(?:\./)*", "", command)
 
     # 寻找内联 Python 代码直接导入的项目模块。
@@ -776,6 +786,9 @@ class ProjectBackend(FilesystemBackend, SandboxBackendProtocol):
 
 
 # 判断文件工具路径是否错误使用容器共享目录。
+ProjectDockerBackend = ProjectBackend
+
+
 def _is_container_path(file_path: str) -> bool:
     """判断文件工具参数是否错误地使用了容器 /shared 路径。"""
     # 把反斜杠转换为斜杠并移除开头的斜杠。
@@ -798,6 +811,7 @@ def _shared_relative_path(value: str) -> str | None:
         # 返回空结果，交由调用方处理原参数。
         return None
     # 移除容器共享目录前缀。
+    # 例："/shared/./src/app.py" 会变成 "./src/app.py"，随后清理为 "src/app.py"。
     relative = normalized.removeprefix("/shared/")
     # 循环跳过相对路径中的 ./ 前缀。
     while relative.startswith("./"):

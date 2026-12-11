@@ -47,7 +47,7 @@ from cdex.paths import MEMORY_PROMPT_PATH, RSI_SKILLS_ROOT, SYSTEM_SKILLS_ROOT, 
 # PromptLoader 负责确定性拼装 system、user 和 memory 多层提示词。
 from cdex.prompts import PromptLoader
 from cdex.prompts.loader import WORKSPACE_PROMPT_BOUNDARY, WORKSPACE_PROMPT_END_BOUNDARY
-from cdex.sandbox_backend import ProjectBackend, ReviewFilesystemBackend, SkillIndexBackend
+from cdex.sandbox_backend import ProjectBackend, ProjectDockerBackend, ReviewFilesystemBackend, SkillIndexBackend
 from cdex.wsl_sandbox import WslSandboxError
 # build_agent_tools 是 cdex/tools 的唯一装配入口，返回主 Agent 的完整工具列表。
 from cdex.tools import build_agent_tools
@@ -398,7 +398,7 @@ def create_agent_engine(
         try:
             provider = approval_provider or DenyApprovalProvider()
             # 使用兼容名称调用项目后端，便于旧集成继续替换该实现。
-            backend = ProjectBackend(
+            backend = ProjectDockerBackend(
                 project_root=settings.project_root,
                 approval_provider=provider,
                 auto_approve_workspace_edits=settings.approval.auto_approve_workspace_edits,
