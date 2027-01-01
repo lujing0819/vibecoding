@@ -69,6 +69,10 @@ python -m cdex.loop --project .
 
 前端会用 LLM 将输入判断为目标模式、定时模式或普通模式，并显示当前判断。分类和审核结果使用 LangChain 的 Pydantic 结构化输出。输入“反复修复测试直到全部通过”等明确的持续目标，会启动目标模式。每轮主 Agent 输出由独立的只读审核 Agent 验证；审核 Agent 使用同一工作区的文件读取能力，但每轮新建 Engine，不继承主 Agent 或上轮审核的上下文，也不记录对话或生成长期记忆。未通过的反馈会交给下一轮，验证通过或达到执行次数上限后自动结束。目标模式默认最多执行 5 次，可在工作区配置中设置 `"goal": {"max_attempts": 10}` 调整；新目标启动时读取配置。目标模式的主 Agent 与普通 Agent 共用工作区会话、上下文和记忆，后台任务窗口会显示当前尝试次数，并在目标完成、达到上限或出错时显示明确的结束状态。输入“停止后台任务”可以停止目标模式和定时循环；正在执行的那一轮可能完成后才退出。
 
+在 Web 或终端输入 `/plan <任务>`，例如 `/plan 重构配置加载并运行相关测试`，可显式让当前请求进入计划模式。Web 和 `python -m cdex.loop` 也支持用自然语言明确要求使用计划模式。Agent 先规划，再执行和验证。单独输入 `/plan` 会显示用法。
+
+在 Web 输入 `/goal <目标>`，例如 `/goal 修复失败的测试，直到全部通过`，可直接启动目标模式。
+
 代码集成：
 
 ```python
@@ -100,6 +104,8 @@ Agent 技能分别放在包内 `cdex/skills/`、`~/.cdex/rsi_skills/` 和用户�
 普通 Agent 每轮任务完成后，将输入、回答和模型/工具消息异步写入
 `~/.cdex/trace/` 的独立 JSON 文件。目标模式汇总所有尝试与审核事件，
 在整个目标结束后只写入一份 trace；定时任务不写入 trace。
+
+模型用量追加到 `~/.cdex/model_usage.jsonl`。每行记录模型名称、用途、调用状态及输入、输出和总 token 数。计数以服务端返回的 `usage` 为准，缺失的计数记录为 `null`。嵌入和重排的输出按 0 个生成 token 记录。本地哈希嵌入不产生模型 token。
 
 运行 `cdex-create-skill` 会直接读取 `~/.cdex/trace/`，并将技能写入
 `~/.cdex/rsi_skills/<name>/SKILL.md`；主函数不接受路径或预览参数。
@@ -156,6 +162,24 @@ Agent 每轮请求开始时准备任务上下文；首次修改工作区文件�
   "system_prompt": ""
 }
 ```
+
+## 输入安全护栏
+
+输入护栏先检查本地关键词规则。要使用阿里云百炼做语义复核，在启动 CDex 的 PowerShell 中设置护栏模型，复用 `~/.cdex/.env` 里的百炼连接。
+
+```powershell
+$env:BAILIAN_SAFEGUARD_MODEL = 'qwen-plus'
+```
+
+百炼收到的是当前请求经本地筛查、脱敏后的文本。脱敏覆盖常见格式的凭据、私钥和邮箱，未匹配的信息可能仍出现在审核文本中。启用的语义护栏无法完成分类时会拦截请求。
+
+如需用本地 GGUF 模型，安装 `python -m pip install -e ".[safeguard]"`，在未设置 `BAILIAN_SAFEGUARD_MODEL` 的情况下指定模型路径。
+
+```powershell
+$env:CDEX_SAFEGUARD_MODEL_PATH = 'C:\models\chat-instruct.gguf'
+```
+
+两个变量都未设置时使用关键词规则。
 
 ## 操作批准
 

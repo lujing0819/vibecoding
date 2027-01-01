@@ -5,17 +5,15 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import os
 import re
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 
-from langchain_openai import ChatOpenAI
 from pydantic import BaseModel, Field
 from typing import Literal
 
-from cdex.memory.environment import load_memory_env
+from cdex.model import create_memory_model, load_memory_model_config
 from cdex.paths import MEMORY_DATABASE_PATH, MEMORY_ROOT, USER_DATA_ROOT
 
 # 项目根目录，即当前脚本所在目录。
@@ -49,12 +47,6 @@ WHERE json_extract(p.data, '$.type') = 'text'
 ORDER BY m.time_created DESC, p.time_created DESC, p.id DESC
 LIMIT 20
 """
-
-
-def load_env() -> None:
-    """读取项目 .env，并将尚未存在的配置写入当前进程环境变量。"""
-    # 所有记忆脚本统一读取 ~/.cdex/.env，避免各脚本相对路径不一致。
-    load_memory_env()
 
 
 def sha256(text: str) -> str:
@@ -198,17 +190,7 @@ def main() -> int:
     # 将命令行字符串转换为上述配置对象。
     args = parser.parse_args()
 
-    # 载入模型 API 配置。
-    load_env()
-    # 百炼和标准 OpenAI Key 二选一，优先使用百炼配置名。
-    api_key = os.environ.get("BAILIAN_API_KEY") or os.environ.get("OPENAI_API_KEY")
-    # OpenAI 兼容接口地址，例如百炼 compatible-mode 地址。
-    base_url = os.environ.get("BAILIAN_BASE_URL")
-    # 实际执行核验的模型名称。
-    model = os.environ.get("MODEL")
-    # Key 和模型缺失时无法继续，立即给出明确错误。
-    if not api_key or not model:
-        raise SystemExit(".env 中必须配置 BAILIAN_API_KEY（或 OPENAI_API_KEY）和 MODEL")
+    model_config = load_memory_model_config()
 
     # 按文件名稳定排序，并排除聚合摘要和旧索引文件。
     graph_files = sorted(
@@ -217,8 +199,7 @@ def main() -> int:
     )
     # 读取历史审计结果，用于增量跳过。
     state = read_state()
-    # 初始化 OpenAI 兼容客户端。
-    auditor = ChatOpenAI(model=model, api_key=api_key, base_url=base_url, temperature=0).with_structured_output(AuditResult)
+    auditor = create_memory_model(model_config, task="audit").with_structured_output(AuditResult)
     # 统计各类处理结果，最后统一输出。
     counts = {"consistent": 0, "corrected": 0, "insufficient": 0, "skipped": 0}
 

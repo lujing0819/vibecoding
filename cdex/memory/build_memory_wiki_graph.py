@@ -8,10 +8,9 @@ import json
 import os
 from pathlib import Path
 
-from langchain_openai import ChatOpenAI
 from pydantic import BaseModel, Field
 
-from cdex.memory.environment import load_memory_env
+from cdex.model import create_memory_model, load_memory_model_config
 from cdex.paths import MEMORY_ROOT, USER_DATA_ROOT
 
 ROOT = USER_DATA_ROOT
@@ -29,19 +28,18 @@ class WikiDocument(BaseModel):
     markdown: str = ""
 
 
+# 一次模型调用返回的一批 Wiki 构建结果。
 class WikiResult(BaseModel):
     operation: str
     source_count: int = 0
     wiki_count: int = 0
+    # 可包含零个、一个或多个主题 Wiki，每个 WikiDocument 对应一个文件。
     wiki_documents: list[WikiDocument] = Field(default_factory=list)
+    # 可选的记忆路由提示词，供 Agent 按主题读取 Wiki。
     index: WikiDocument | None = None
+    # 可选的 Wiki 图谱整体摘要。
     summary: WikiDocument | None = None
     warnings: list[str] = Field(default_factory=list)
-
-
-def load_env() -> None:
-    """加载并返回所需数据。"""
-    load_memory_env()
 
 
 def read_sources(source_dir: Path) -> list[dict]:
@@ -151,12 +149,7 @@ def main() -> int:
     if args.batch_size < 1:
         raise SystemExit("--batch-size 必须是大于 0 的整数")
 
-    load_env()
-    api_key = os.environ.get("BAILIAN_API_KEY") or os.environ.get("OPENAI_API_KEY")
-    base_url = os.environ.get("BAILIAN_BASE_URL")
-    model = os.environ.get("MODEL")
-    if not api_key or not model:
-        raise SystemExit(".env 中必须配置 BAILIAN_API_KEY（或 OPENAI_API_KEY）和 MODEL")
+    model_config = load_memory_model_config()
     prompt = PROMPT_PATH.read_text(encoding="utf-8-sig")
     sources = read_sources(args.source)
     if not sources:
@@ -185,7 +178,7 @@ def main() -> int:
         "请根据以下输入执行内容提取，按结构化字段返回结果。\n\n"
         + json.dumps(payload, ensure_ascii=False)
     )
-    extractor = ChatOpenAI(model=model, api_key=api_key, base_url=base_url, temperature=0.1).with_structured_output(WikiResult)
+    extractor = create_memory_model(model_config, task="build_wiki").with_structured_output(WikiResult)
     result = extractor.invoke(instruction).model_dump(exclude_none=True)
     if result.get("operation") == "error":
         raise SystemExit(json.dumps(result, ensure_ascii=False, indent=2))

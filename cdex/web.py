@@ -17,12 +17,12 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from langchain_openai import ChatOpenAI
-
 from cdex.config import load_config
-from cdex.engine import AgentEngine, create_agent_engine
+from cdex.engine import AgentEngine, create_agent_engine, plan_command_task
 from cdex.goal import GoalReview, GoalRunner
-from cdex.loop import GoalTask, ScheduledTask, StopTask, TaskLoop, parse_request
+from cdex.loop import GoalTask, PlanTask, ScheduledTask, StopTask, TaskLoop, parse_request
+from cdex.model import create_chat_model
+from cdex.safeguard import QueryRejected, SafeguardUnavailable, check_query
 from cdex.trace import log_trace_failure, submit_trace
 from cdex.clients.web_approval import WebApprovalProvider
 
@@ -60,22 +60,31 @@ class WorkspaceRegistry:
         progress_callback: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
         root = _validate_workspace(workspace)
-        if not message.strip():
+        parts = message.split(maxsplit=1)
+        if not parts:
             raise ValueError("任务内容不能为空")
+        goal_command = parts[0] == "/goal"
+        if goal_command and len(parts) == 1:
+            raise ValueError("用法：/goal <目标>")
+        if goal_command:
+            scheduled = GoalTask(check_query(parts[1].strip()))
+        else:
+            message = check_query(message)
+        if plan_command_task(message) is not None:
+            if progress_callback is not None:
+                progress_callback({"type": "mode", "mode": "plan"})
+            return {"scheduled": False, "answer": self.invoke(workspace, message, progress_callback),
+                    "token_usage": self.context_usage(workspace)}
         settings = load_config(root)
-        model = ChatOpenAI(
-            model=settings.model.model_name,
-            api_key=settings.model.api_key,
-            base_url=settings.model.base_url,
-            temperature=settings.model.temperature,
-            use_responses_api=False,
-        )
-        scheduled = parse_request(message, model)
+        if not goal_command:
+            model = create_chat_model(settings.model)
+            scheduled = parse_request(message, model)
         if isinstance(scheduled, StopTask):
             if progress_callback is not None:
                 progress_callback({"type": "mode", "mode": "stop"})
             return self.stop_tasks(workspace)
         if isinstance(scheduled, GoalTask):
+            scheduled = GoalTask(check_query(scheduled.goal))
             if progress_callback is not None:
                 progress_callback({"type": "mode", "mode": "goal"})
             with self._task_lock:
@@ -116,11 +125,17 @@ class WorkspaceRegistry:
                 self._goals[root] = runner
                 runner.start()
             return {"goal_started": True, "goal": scheduled.goal}
+        if isinstance(scheduled, PlanTask):
+            if progress_callback is not None:
+                progress_callback({"type": "mode", "mode": "plan"})
+            return {"scheduled": False, "answer": self.invoke(workspace, f"/plan {scheduled.task}", progress_callback),
+                    "token_usage": self.context_usage(workspace)}
         if scheduled is None:
             if progress_callback is not None:
                 progress_callback({"type": "mode", "mode": "normal"})
             return {"scheduled": False, "answer": self.invoke(workspace, message, progress_callback),
                     "token_usage": self.context_usage(workspace)}
+        scheduled = ScheduledTask(scheduled.interval_seconds, check_query(scheduled.task))
         if progress_callback is not None:
             progress_callback({"type": "mode", "mode": "loop"})
         with self._task_lock:
@@ -223,6 +238,7 @@ class WorkspaceRegistry:
         root = _validate_workspace(workspace)
         if not message.strip():
             raise ValueError("消息不能为空")
+        message = check_query(message)
         with self._lock:
             engine = self._engines.get(root)
             if engine is None:
@@ -239,6 +255,7 @@ class WorkspaceRegistry:
         root = _validate_workspace(workspace)
         if not message.strip():
             raise ValueError("消息不能为空")
+        message = check_query(message)
         with self._lock:
             engine = self._engines.get(root)
             if engine is None:
@@ -336,6 +353,10 @@ class WebApplication:
             if not isinstance(payload, dict) or not isinstance(payload.get("workspace"), str) or not isinstance(payload.get("message"), str):
                 raise ValueError("workspace 和 message 必须是字符串")
             return HTTPStatus.OK, self.registry.schedule(payload["workspace"], payload["message"])
+        except QueryRejected as error:
+            return HTTPStatus.FORBIDDEN, {"error": str(error)}
+        except SafeguardUnavailable as error:
+            return HTTPStatus.SERVICE_UNAVAILABLE, {"error": str(error)}
         except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as error:
             return HTTPStatus.BAD_REQUEST, {"error": str(error)}
         except Exception as error:
@@ -386,6 +407,10 @@ class WebApplication:
                 "workspace": str(Path(workspace).resolve()),
                 "token_usage": self.registry.context_usage(workspace),
             }
+        except QueryRejected as error:
+            return HTTPStatus.FORBIDDEN, {"error": str(error)}
+        except SafeguardUnavailable as error:
+            return HTTPStatus.SERVICE_UNAVAILABLE, {"error": str(error)}
         except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as error:
             return HTTPStatus.BAD_REQUEST, {"error": str(error)}
         except Exception as error:
@@ -429,6 +454,8 @@ class WebApplication:
                     else:
                         events.put({"type": "done", "message": "执行完毕", "answer": result["answer"],
                                     "token_usage": result["token_usage"]})
+                except (QueryRejected, SafeguardUnavailable) as error:
+                    events.put({"type": "error", "message": str(error)})
                 except Exception as error:
                     events.put({"type": "error", "message": f"执行失败：{error}"})
 
@@ -837,7 +864,7 @@ async function send(){
         if(!line.trim())continue;
         const event=JSON.parse(line);
         if(event.type==='mode'){
-          agentMode.textContent={goal:'目标模式',loop:'定时模式',normal:'普通模式',stop:'停止任务'}[event.mode]||'自动判断模式';
+          agentMode.textContent={goal:'目标模式',loop:'定时模式',normal:'普通模式',stop:'停止任务',plan:'计划模式'}[event.mode]||'自动判断模式';
           status.textContent=agentMode.textContent;
           continue;
         }

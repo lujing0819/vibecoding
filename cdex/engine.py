@@ -22,8 +22,6 @@ from deepagents_docker import DockerError
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
 # BaseTool 是外部注入工具必须遵循的 LangChain 基础接口。
 from langchain_core.tools import BaseTool
-# ChatOpenAI 用于连接 OpenAI API 以及兼容 OpenAI 协议的模型服务。
-from langchain_openai import ChatOpenAI
 # InMemorySaver 为同一个 thread_id 保存当前进程内的多轮会话状态。
 from langgraph.checkpoint.memory import InMemorySaver
 
@@ -43,10 +41,12 @@ from cdex.memory import ConversationDatabase, ConversationRecordingMiddleware, M
 # 默认数据库路径指向 ~/.cdex/memory.db。
 from cdex.memory.middleware import DEFAULT_DATABASE_PATH
 from cdex.mcp import MCPManager
+from cdex.model import create_chat_model
 from cdex.paths import MEMORY_PROMPT_PATH, RSI_SKILLS_ROOT, SYSTEM_SKILLS_ROOT, USER_SKILLS_ROOT
 # PromptLoader 负责确定性拼装 system、user 和 memory 多层提示词。
 from cdex.prompts import PromptLoader
 from cdex.prompts.loader import WORKSPACE_PROMPT_BOUNDARY, WORKSPACE_PROMPT_END_BOUNDARY
+from cdex.safeguard import check_query
 from cdex.sandbox_backend import ProjectBackend, ProjectDockerBackend, ReviewFilesystemBackend, SkillIndexBackend
 from cdex.wsl_sandbox import WslSandboxError
 # build_agent_tools 是 cdex/tools 的唯一装配入口，返回主 Agent 的完整工具列表。
@@ -137,11 +137,16 @@ class AgentEngine:
         # 去掉首尾空白后没有内容的输入不进入模型，也不会创建任务。
         if not message.strip():
             raise ValueError("message 不能为空")
+        message = str(check_query(message))
         # 优先处理 /clear、/compress 等本地指令，避免把它们交给 Agent。
         command_result = self._run_special_command(message)
         # 本地指令已有结果时直接返回，不启动普通对话流程。
         if command_result is not None:
             return command_result
+        plan_task = plan_command_task(message)
+        plan_mode = plan_task is not None
+        if plan_task is not None:
+            message = plan_task
         # 为本轮请求登记任务上下文；真正的 TaskManager 会在首次改文件时创建。
         if self._sandbox is not None and hasattr(self._sandbox, "begin_task"):
             # 组合线程 ID 与随机 ID，保证同一会话的不同任务各有独立记录。
@@ -160,10 +165,10 @@ class AgentEngine:
             with self._event_dispatcher.bind(progress_callback):
                 # 支持流事件的图通过辅助方法收集进度和最终状态。
                 if hasattr(self._graph, "stream"):
-                    result = self._invoke_with_progress(payload, progress_callback)
+                    result = self._invoke_with_progress(payload, progress_callback, plan_mode=plan_mode)
                 # 仅支持同步调用的图直接执行并读取结果。
                 else:
-                    result = self._graph.invoke(payload, config=self._run_config())
+                    result = self._graph.invoke(payload, config=self._run_config(plan_mode=plan_mode))
             # 只有图正常返回才标记完成；异常不会把部分修改当作成功。
             completed = True
         finally:
@@ -203,6 +208,8 @@ class AgentEngine:
     def _run_special_command(self, message: str) -> str | None:
         """执行不进入模型上下文的斜杠指令。"""
         command = message.strip()
+        if command == "/plan":
+            return "用法：/plan <任务>"
         if command == "/clear":
             self.thread_id = uuid4().hex
             self._conversation_messages = []
@@ -233,14 +240,16 @@ class AgentEngine:
         self,
         payload: dict[str, list[HumanMessage]],
         progress_callback: Callable[[dict[str, Any]], None] | None = None,
+        *,
+        plan_mode: bool = False,
     ) -> dict[str, Any]:
         """执行状态流，并把工具调用及其结果实时打印到终端。"""
         result: dict[str, Any] = {}
         seen_message_ids: set[str] = set()
-        mode = "普通模式"
+        mode = "plan模式" if plan_mode else "普通模式"
         for event in self._graph.stream(
             payload,
-            config=self._run_config(),
+            config=self._run_config(plan_mode=plan_mode),
             stream_mode="values",
         ):
             result = event
@@ -261,10 +270,15 @@ class AgentEngine:
         # 与 invoke 保持相同的输入校验，防止两种接口行为不一致。
         if not message.strip():
             raise ValueError("message 不能为空")
+        message = str(check_query(message))
         command_result = self._run_special_command(message)
         if command_result is not None:
             yield command_result
             return
+        plan_task = plan_command_task(message)
+        plan_mode = plan_task is not None
+        if plan_task is not None:
+            message = plan_task
         if self._sandbox is not None and hasattr(self._sandbox, "begin_task"):
             self._sandbox.begin_task(message, f"{self.thread_id}-{uuid4().hex}")
         # stream 返回图执行过程中的多个状态快照，而不是只返回最终状态。
@@ -274,7 +288,7 @@ class AgentEngine:
             self._approval_provider.begin_request()
         try:
             with self._event_dispatcher.bind(progress_callback):
-                yield from self._stream_messages(message, user_message_id)
+                yield from self._stream_messages(message, user_message_id, plan_mode=plan_mode)
             completed = True
         finally:
             if self._approval_provider is not None:
@@ -291,12 +305,12 @@ class AgentEngine:
         if completed and self._memory_scheduler is not None:
             self._memory_scheduler.notify()
 
-    def _stream_messages(self, message: str, user_message_id: str) -> Iterator[str]:
+    def _stream_messages(self, message: str, user_message_id: str, *, plan_mode: bool = False) -> Iterator[str]:
         for event in self._graph.stream(
             # 每次用户输入都有独立 ID，以支持数据库去重与来源追踪。
             {"messages": [HumanMessage(content=message, id=user_message_id)]},
             # 复用当前引擎的线程 ID，从而保留已有多轮上下文。
-            config=self._run_config(),
+            config=self._run_config(plan_mode=plan_mode),
             # values 模式返回每一步合并后的完整状态，便于直接读取 messages。
             stream_mode="values",
         ):
@@ -334,10 +348,13 @@ class AgentEngine:
         else:
             submit_trace(trace).add_done_callback(log_trace_failure)
 
-    def _run_config(self) -> dict[str, Any]:
+    def _run_config(self, *, plan_mode: bool = False) -> dict[str, Any]:
         """构造 LangGraph 每次运行所需的可配置线程参数。"""
         # configurable.thread_id 是 LangGraph checkpointer 识别会话的标准位置。
-        return {"configurable": {"thread_id": self.thread_id}}
+        configurable: dict[str, Any] = {"thread_id": self.thread_id}
+        if plan_mode:
+            configurable["cdex_plan_mode"] = True
+        return {"configurable": configurable}
 
 
 def create_agent_engine(
@@ -371,19 +388,7 @@ def create_agent_engine(
     if not review_mode:
         ensure_project_config(config_root)
     settings = config or load_config(config_root)
-    # 创建 OpenAI 兼容聊天模型实例，Deep Agents 会通过它进行每次推理。
-    model = ChatOpenAI(
-        # 模型名称来自统一配置，例如 gpt-5-mini 或兼容服务提供的模型名。
-        model=settings.model.model_name,
-        # 密钥只传给模型客户端，不写入提示词、日志或工具结果。
-        api_key=settings.model.api_key,
-        # base_url 允许接入任意实现 OpenAI Chat Completions 协议的服务。
-        base_url=settings.model.base_url,
-        # 温度控制生成随机性；编码任务通常使用较低值保证稳定性。
-        temperature=settings.model.temperature,
-        # 强制使用 Chat Completions，兼容更多第三方 OpenAI 协议服务。
-        use_responses_api=False,
-    )
+    model = create_chat_model(settings.model)
     # 固定沙箱目录作为唯一共享目录挂载到 /shared；避免容器直接读写整个项目目录。
     provider: ApprovalProvider | None = None
     if review_mode:
@@ -544,6 +549,14 @@ def create_agent_engine(
         project_root=settings.project_root,
         approval_provider=provider,
     )
+
+
+def plan_command_task(message: str) -> str | None:
+    """返回 /plan 的任务文本，空字符串表示缺少任务。"""
+    parts = message.split(maxsplit=1)
+    if not parts or parts[0] != "/plan":
+        return None
+    return parts[1].strip() if len(parts) > 1 else ""
 
 
 def _human_message_count(messages: Sequence[BaseMessage]) -> int:

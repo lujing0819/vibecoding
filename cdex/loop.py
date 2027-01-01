@@ -10,12 +10,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
-from langchain_openai import ChatOpenAI
 from pydantic import BaseModel, Field, StrictBool, StrictFloat, StrictInt, StrictStr
 
 from cdex.config import load_config
-from cdex.engine import AgentEngine, create_agent_engine
+from cdex.engine import AgentEngine, create_agent_engine, plan_command_task
 from cdex.approval import ApprovalProvider
+from cdex.model import create_chat_model
+from cdex.safeguard import QueryRejected, SafeguardUnavailable, check_query
 
 
 @dataclass(frozen=True)
@@ -34,19 +35,26 @@ class GoalTask:
     goal: str
 
 
+@dataclass(frozen=True)
+class PlanTask:
+    task: str
+
+
 class RequestClassification(BaseModel):
     scheduled: StrictBool = Field(description="是否为明确指定重复间隔的定时任务")
     goal_mode: StrictBool = Field(default=False, description="是否要求反复尝试直至目标达成")
+    plan_mode: StrictBool = Field(default=False, description="是否明确要求使用计划模式执行任务")
     stop: StrictBool = Field(default=False, description="是否要求停止后台任务")
     interval_seconds: StrictInt | StrictFloat | None = Field(default=None, description="定时间隔，单位为秒")
     task: StrictStr | None = Field(default=None, description="去掉定时描述后的任务或目标文本")
 
 
-def parse_request(question: str, model: Any) -> ScheduledTask | StopTask | GoalTask | None:
+def parse_request(question: str, model: Any) -> ScheduledTask | StopTask | GoalTask | PlanTask | None:
     parsed = model.with_structured_output(RequestClassification).invoke([
-        ("system", "判断用户输入是定时任务、需要反复执行直到验证通过的目标、停止后台任务，还是普通请求。"
+        ("system", "判断用户输入是定时任务、持续目标、计划模式、停止后台任务，还是普通请求。"
          "仅当重复间隔明确时 scheduled 才为 true。仅当用户明确要求反复尝试直至达成目标时 goal_mode 才为 true。"
-         "仅当用户明确要求停止定时或目标任务时 stop 才为 true。三种模式互斥。"
+         "仅当用户明确要求使用计划模式执行任务时 plan_mode 才为 true。"
+         "仅当用户明确要求停止定时或目标任务时 stop 才为 true。最多将一个标记设为 true。"
          "将小时、分钟换算成秒；task 保留用户要执行的内容，去掉定时描述。"
          "不要执行任务，也不要猜测未给出的时间。"),
         ("human", question),
@@ -60,6 +68,8 @@ def parse_request(question: str, model: Any) -> ScheduledTask | StopTask | GoalT
         if not isinstance(task, str) or not task.strip():
             raise ValueError("目标内容不能为空")
         return GoalTask(task.strip())
+    if parsed.plan_mode:
+        return PlanTask(question.strip())
     if not parsed.scheduled:
         return None
     interval = parsed.interval_seconds
@@ -158,13 +168,7 @@ def start_loop(
         if _runtime is not None:
             return
         settings = load_config(project_root or Path.cwd())
-        model = ChatOpenAI(
-            model=settings.model.model_name,
-            api_key=settings.model.api_key,
-            base_url=settings.model.base_url,
-            temperature=settings.model.temperature,
-            use_responses_api=False,
-        )
+        model = create_chat_model(settings.model)
         engine = (
             create_agent_engine(config=settings, approval_provider=approval_provider)
             if approval_provider is not None
@@ -175,18 +179,25 @@ def start_loop(
 
 def run_loop(question: str) -> str:
     """处理一条输入，并返回回答或定时任务确认信息。"""
-    question = question.strip()
-    if not question:
+    stripped = question.strip()
+    if not stripped:
         return ""
+    question = check_query(question if question == stripped else stripped)
     start_loop()
     assert _runtime is not None
     model, loop = _runtime
+    if plan_command_task(question) is not None:
+        return f"Agent> {loop.invoke(question)}"
     scheduled = parse_request(question, model)
     if isinstance(scheduled, StopTask):
         stop_loop()
         return "已停止定时任务。"
+    if isinstance(scheduled, PlanTask):
+        return f"Agent> {loop.invoke(f'/plan {scheduled.task}')}"
     if scheduled is None:
         return f"Agent> {loop.invoke(question)}"
+    if isinstance(scheduled, ScheduledTask):
+        scheduled = ScheduledTask(scheduled.interval_seconds, check_query(scheduled.task))
     loop.add(scheduled)
     print(f"已安排每 {scheduled.interval_seconds:g} 秒执行：{scheduled.task}", flush=True)
     try:
@@ -217,12 +228,15 @@ def main() -> None:
     try:
         question = input("你> ").strip()
         if question:
+            question = check_query(question)
             start_loop(args.project, approval_provider=CliApprovalProvider())
             answer = run_loop(question)
             if answer:
                 print(answer)
     except (EOFError, KeyboardInterrupt):
         print("\n已退出。")
+    except (QueryRejected, SafeguardUnavailable) as error:
+        print(error)
     except Exception as error:
         print(f"处理失败：{error}")
     finally:

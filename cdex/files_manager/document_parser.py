@@ -15,6 +15,7 @@ from zipfile import BadZipFile, ZipFile
 
 import requests
 
+from cdex.model import mineru_model_version, record_model_usage
 from cdex.paths import ENV_PATH
 
 
@@ -108,7 +109,7 @@ def _parse_with_mineru(source: Path) -> str:
     token = _mineru_token()
     poll_interval = _positive_float_env("MINERU_POLL_INTERVAL_SECONDS", 2.0)
     timeout = _positive_float_env("MINERU_TIMEOUT_SECONDS", 600.0)
-    model_version = os.environ.get("MINERU_MODEL_VERSION", "vlm").strip() or "vlm"
+    model_version = mineru_model_version()
     headers = {"Authorization": f"Bearer {token}"}
     data_id = hashlib.sha256(str(source).encode("utf-8")).hexdigest()[:24]
 
@@ -137,6 +138,7 @@ def _parse_with_mineru(source: Path) -> str:
         poll_interval=poll_interval,
         timeout=timeout,
     )
+    record_model_usage(model_version, "parse", "mineru", result.get("usage"))
     zip_url = result.get("full_zip_url")
     if not isinstance(zip_url, str) or not zip_url:
         raise RuntimeError("MinerU 任务完成但未返回结果下载 URL")

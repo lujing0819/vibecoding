@@ -5,8 +5,6 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-import re
-import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +19,8 @@ from pydantic import BaseModel, ConfigDict, Field
 from cdex.config import AgentConfig, FileReadConfig, load_config
 from cdex.files_manager import parse_document
 from cdex.files_manager.document_parser import SUPPORTED_SUFFIXES
+from cdex.model import BailianReranker as BailianReranker
+from cdex.model import LocalHashEmbeddings, create_chat_model, create_embeddings, create_reranker
 from cdex.paths import workspace_data_root
 from cdex.tools.contracts import result
 
@@ -301,33 +301,6 @@ def _message_text(message: Any) -> str:
     ).strip()
 
 
-class LocalHashEmbeddings(Embeddings):
-    """无需外部服务的确定性字符 n-gram embedding，供本地 RAG 索引使用。"""
-
-    dimensions = 384
-
-    def embed_documents(self, texts: list[str]) -> list[list[float]]:
-        """实现 embed_documents 对应的内部处理逻辑。"""
-        return [self._embed(text) for text in texts]
-
-    def embed_query(self, text: str) -> list[float]:
-        """实现 embed_query 对应的内部处理逻辑。"""
-        return self._embed(text)
-
-    def _embed(self, text: str) -> list[float]:
-        """实现 embed 对应的内部处理逻辑。"""
-        normalized = re.sub(r"\s+", " ", text.lower()).strip()
-        features = normalized.split()
-        features.extend(normalized[index : index + 2] for index in range(len(normalized) - 1))
-        vector = [0.0] * self.dimensions
-        for feature in features:
-            digest = hashlib.md5(feature.encode("utf-8"), usedforsecurity=False).digest()
-            position = int.from_bytes(digest[:4], "big") % self.dimensions
-            vector[position] += -1.0 if digest[4] & 1 else 1.0
-        norm = math.sqrt(sum(value * value for value in vector))
-        return [value / norm for value in vector] if norm else vector
-
-
 def _file_md5(path: Path) -> str:
     """实现 file_md5 对应的内部处理逻辑。"""
     digest = hashlib.md5(usedforsecurity=False)
@@ -370,86 +343,15 @@ def _index_matches(
     )
 
 
-class BailianReranker:
-    """封装 BailianReranker 相关状态与操作。"""
-    def __init__(self, api_key: str, model: str, base_url: str, timeout: float = 30.0) -> None:
-        """实现 init__ 对应的内部处理逻辑。"""
-        self.api_key = api_key
-        self.model = model
-        self.base_url = base_url
-        self.timeout = timeout
-
-    def rerank(
-        self,
-        query: str,
-        documents: list[Document],
-        *,
-        top_n: int,
-    ) -> list[Document]:
-        """实现 rerank 对应的内部处理逻辑。"""
-        payload = json.dumps(
-            {
-                "model": self.model,
-                "input": {
-                    "query": query,
-                    "documents": [document.page_content for document in documents],
-                },
-                "parameters": {"top_n": top_n, "return_documents": False},
-            },
-            ensure_ascii=False,
-        ).encode("utf-8")
-        request = urllib.request.Request(
-            self.base_url,
-            data=payload,
-            headers={
-                "Authorization": f"Bearer {self.api_key}",
-                "Content-Type": "application/json",
-            },
-            method="POST",
-        )
-        with urllib.request.urlopen(request, timeout=self.timeout) as response:
-            body = json.loads(response.read().decode("utf-8"))
-        results = body.get("output", {}).get("results", [])
-        ranked: list[Document] = []
-        for item in results:
-            index = item.get("index")
-            if isinstance(index, int) and 0 <= index < len(documents):
-                ranked.append(documents[index])
-        if not ranked:
-            raise RuntimeError("百炼 rerank 未返回有效结果")
-        return ranked[:top_n]
-
-
 def _build_cli_reader(config: AgentConfig) -> QueryFileReader:
-    """构建并返回目标结构。"""
-    from langchain_openai import ChatOpenAI, OpenAIEmbeddings
-
-    model = ChatOpenAI(
-        model=config.model.model_name,
-        api_key=config.model.api_key,
-        base_url=config.model.base_url,
-        temperature=config.model.temperature,
-        use_responses_api=False,
-    )
-    embeddings = OpenAIEmbeddings(
-        model=config.model.embedding_model,
-        api_key=config.model.api_key,
-        base_url=config.model.base_url,
-        chunk_size=20,
-        check_embedding_ctx_length=False,
-    )
-    reranker = BailianReranker(
-        api_key=config.model.api_key,
-        model=config.model.rerank_model,
-        base_url=config.model.rerank_base_url,
-    )
+    """创建独立运行文件读取工具时使用的读取器。"""
     return QueryFileReader(
         config.project_root,
         config.file_read,
-        model,
-        embeddings=embeddings,
+        create_chat_model(config.model),
+        embeddings=create_embeddings(config.model),
         embedding_model=config.model.embedding_model,
-        reranker=reranker,
+        reranker=create_reranker(config.model),
     )
 
 

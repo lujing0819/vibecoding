@@ -13,6 +13,15 @@ from typing import Any
 from langchain.agents.middleware import AgentMiddleware
 from langchain.agents.middleware.types import ModelRequest, ModelResponse
 from langchain_core.messages import SystemMessage
+from langchain_core.runnables.config import ensure_config
+
+
+PLAN_MODE_INSTRUCTION = (
+    "用户通过 /plan 显式选择了本轮的 plan 模式。无需再根据任务复杂度选择模式。"
+    "按 planning → executing → verifying → completed 推进。"
+    "先只读探索，列出步骤、涉及的文件和验收条件。再按计划执行，独立子任务可调用 subagent。"
+    "最后检查整体结果，并说明完成内容、验证结果和遗留问题。"
+)
 
 
 class DynamicRuntimeContextMiddleware(AgentMiddleware):
@@ -37,6 +46,8 @@ class DynamicRuntimeContextMiddleware(AgentMiddleware):
 
     def _with_runtime_context(self, request: ModelRequest[Any]) -> ModelRequest[Any]:
         context = build_runtime_context(self.project_root)
+        if ensure_config()["configurable"].get("cdex_plan_mode"):
+            context = f"{context}\n\n{PLAN_MODE_INSTRUCTION}"
         base_content = request.system_message.content if request.system_message else ""
         if not isinstance(base_content, str):
             base_content = str(base_content)

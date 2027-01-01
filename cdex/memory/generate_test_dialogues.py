@@ -4,14 +4,13 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 
-from langchain_openai import ChatOpenAI
+from langchain_core.language_models import BaseChatModel
 from pydantic import BaseModel, Field
 
-from cdex.memory.environment import load_memory_env
+from cdex.model import create_memory_model, load_memory_model_config
 from cdex.paths import MEMORY_ROOT
 
 DEFAULT_OUTPUT = MEMORY_ROOT / "test_dialogues.jsonl"
@@ -26,11 +25,6 @@ class DialogueBatch(BaseModel):
     dialogues: list[DialoguePair] = Field(description="生成的对话列表")
 
 
-def load_env() -> None:
-    """加载并返回所需数据。"""
-    load_memory_env()
-
-
 def today_start_millis() -> int:
     """实现 today_start_millis 对应的内部处理逻辑。"""
     today = date.today()
@@ -38,7 +32,7 @@ def today_start_millis() -> int:
     return int(start.timestamp() * 1000)
 
 
-def build_records(count: int, seed: int, client: ChatOpenAI, model: str) -> list[dict]:
+def build_records(count: int, seed: int, client: BaseChatModel, model: str) -> list[dict]:
     """构建并返回目标结构。"""
     if count < 1:
         raise ValueError("count 必须大于 0")
@@ -82,14 +76,9 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=20261115)
     args = parser.parse_args()
 
-    load_env()
-    api_key = os.environ.get("BAILIAN_API_KEY") or os.environ.get("OPENAI_API_KEY")
-    base_url = os.environ.get("BAILIAN_BASE_URL")
-    model = os.environ.get("MODEL")
-    if not api_key or not model:
-        raise SystemExit(".env 中必须配置 BAILIAN_API_KEY（或 OPENAI_API_KEY）和 MODEL")
-    client = ChatOpenAI(model=model, api_key=api_key, base_url=base_url, temperature=0.8)
-    records = build_records(args.count, args.seed, client, model)
+    model_config = load_memory_model_config()
+    client = create_memory_model(model_config, task="generate_test_dialogues")
+    records = build_records(args.count, args.seed, client, model_config.model_name)
     if len(records) < args.count:
         raise SystemExit(f"模型只生成了 {len(records)} 条，未写入不完整数据。请重试。")
     args.output.parent.mkdir(parents=True, exist_ok=True)

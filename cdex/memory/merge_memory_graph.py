@@ -7,10 +7,10 @@ import json
 import os
 from pathlib import Path
 
-from langchain_openai import ChatOpenAI
+from langchain_core.language_models import BaseChatModel
 from pydantic import BaseModel, Field
 
-from cdex.memory.environment import load_memory_env
+from cdex.model import create_memory_model, load_memory_model_config
 from cdex.paths import MEMORY_ROOT, USER_DATA_ROOT
 
 ROOT = USER_DATA_ROOT
@@ -30,11 +30,6 @@ class MergeDecision(BaseModel):
     markdown: str = ""
 
 
-def load_env() -> None:
-    """加载并返回所需数据。"""
-    load_memory_env()
-
-
 def graph_files(graph_dir: Path) -> dict[str, Path]:
     """实现 graph_files 对应的内部处理逻辑。"""
     return {
@@ -44,7 +39,7 @@ def graph_files(graph_dir: Path) -> dict[str, Path]:
     }
 
 
-def candidate_groups(client: ChatOpenAI, model: str, memory_prompt: str, paths: list[str]) -> list[list[str]]:
+def candidate_groups(client: BaseChatModel, model: str, memory_prompt: str, paths: list[str]) -> list[list[str]]:
     """实现 candidate_groups 对应的内部处理逻辑。"""
     prompt = f"""你是 Markdown 记忆 Wiki 的重复主题发现器。
 根据 memory_prompt 中的路由摘要，找出主题高度重叠、边界难以区分、可能适合合并的 Wiki 文件。
@@ -76,7 +71,7 @@ memory_prompt:
     return groups
 
 
-def compare_group(client: ChatOpenAI, model: str, group: list[str], files: dict[str, Path]) -> dict:
+def compare_group(client: BaseChatModel, model: str, group: list[str], files: dict[str, Path]) -> dict:
     """实现 compare_group 对应的内部处理逻辑。"""
     documents = [
         {"path": path, "markdown": files[path].read_text(encoding="utf-8-sig")}
@@ -115,7 +110,7 @@ def safe_new_path(graph_dir: Path, relative: str, old_paths: set[Path]) -> Path:
     return target
 
 
-def rebuild_memory_prompt(client: ChatOpenAI, model: str, files: dict[str, Path]) -> str:
+def rebuild_memory_prompt(client: BaseChatModel, model: str, files: dict[str, Path]) -> str:
     """实现 rebuild_memory_prompt 对应的内部处理逻辑。"""
     summaries = [
         {"path": path, "markdown": file.read_text(encoding="utf-8-sig")}
@@ -149,25 +144,20 @@ def main() -> int:
     parser.add_argument("--dry-run", action="store_true", help="只识别和比较，不写入或删除文件")
     args = parser.parse_args()
 
-    load_env()
-    api_key = os.environ.get("BAILIAN_API_KEY") or os.environ.get("OPENAI_API_KEY")
-    base_url = os.environ.get("BAILIAN_BASE_URL")
-    model = os.environ.get("MODEL")
-    if not api_key or not model:
-        raise SystemExit(".env 中必须配置 BAILIAN_API_KEY（或 OPENAI_API_KEY）和 MODEL")
+    model_config = load_memory_model_config()
     if not args.prompt.exists():
         raise SystemExit(f"memory_prompt 不存在：{args.prompt}")
 
-    client = ChatOpenAI(model=model, api_key=api_key, base_url=base_url, temperature=0)
+    client = create_memory_model(model_config, task="merge")
     files = graph_files(args.graph)
     groups = candidate_groups(
-        client, model, args.prompt.read_text(encoding="utf-8-sig"), list(files)
+        client, model_config.model_name, args.prompt.read_text(encoding="utf-8-sig"), list(files)
     )
     print("候选组：" + json.dumps(groups, ensure_ascii=False))
     merged = []
 
     for group in groups:
-        result = compare_group(client, model, group, files)
+        result = compare_group(client, model_config.model_name, group, files)
         print(json.dumps({"group": group, **result}, ensure_ascii=False))
         if not result["merge"] or args.dry_run:
             continue
@@ -187,7 +177,7 @@ def main() -> int:
         files = graph_files(args.graph)
 
     if merged and not args.dry_run:
-        prompt_content = rebuild_memory_prompt(client, model, graph_files(args.graph))
+        prompt_content = rebuild_memory_prompt(client, model_config.model_name, graph_files(args.graph))
         temporary = args.prompt.with_suffix(".tmp")
         temporary.write_text(prompt_content + "\n", encoding="utf-8")
         temporary.replace(args.prompt)

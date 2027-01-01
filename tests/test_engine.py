@@ -1,7 +1,11 @@
+from langchain.agents import create_agent
+from langchain_core.language_models.fake_chat_models import FakeListChatModel
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from langgraph.checkpoint.memory import InMemorySaver
 import pytest
 
 from cdex.config import AgentConfig, ConfigurationError, ModelConfig
+from cdex.context.runtime_context import DynamicRuntimeContextMiddleware, PLAN_MODE_INSTRUCTION
 from cdex.engine import AgentEngine, create_agent_engine
 from cdex.events import EventDispatcher
 from cdex.goal import GoalReview
@@ -320,6 +324,34 @@ def test_compress_reports_when_history_is_already_compressed():
     ]
 
     assert engine.invoke("/compress") == "历史上下文已经压缩，无需重复压缩。"
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_plan_command_applies_to_the_current_turn_only(tmp_path, stream):
+    requests = []
+
+    class Model(FakeListChatModel):
+        def _call(self, messages, **kwargs):
+            requests.append(messages)
+            return super()._call(messages, **kwargs)
+
+    graph = create_agent(
+        Model(responses=["完成"], disable_streaming=True),
+        middleware=[DynamicRuntimeContextMiddleware(tmp_path)],
+        checkpointer=InMemorySaver(),
+    )
+    engine = AgentEngine(graph)
+    run = (lambda message: list(engine.stream(message))[-1]) if stream else engine.invoke
+
+    assert run("/plan") == "用法：/plan <任务>"
+    assert run("/plan\t检查文件") == "完成"
+    assert run("后续问题") == "完成"
+    assert len(requests) == 2
+    assert PLAN_MODE_INSTRUCTION in requests[0][0].content
+    assert PLAN_MODE_INSTRUCTION not in requests[1][0].content
+    assert [message.content for message in requests[1] if isinstance(message, HumanMessage)] == [
+        "检查文件", "后续问题",
+    ]
 
 
 def test_unknown_slash_input_is_sent_to_model():

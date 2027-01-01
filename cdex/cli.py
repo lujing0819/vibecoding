@@ -9,6 +9,7 @@ from typing import Any
 
 from cdex.config import ConfigurationError
 from cdex.engine import create_agent_engine
+from cdex.safeguard import QueryRejected, SafeguardUnavailable
 from cdex.clients.cli_approval import CliApprovalProvider
 
 
@@ -41,6 +42,9 @@ def main() -> None:
             _interactive_loop(engine)
         finally:
             engine.close()
+    except (QueryRejected, SafeguardUnavailable) as error:
+        print(error, file=sys.stderr)
+        raise SystemExit(1) from None
     except (ConfigurationError, KeyboardInterrupt) as error:
         if isinstance(error, ConfigurationError):
             print(f"配置错误: {error}", file=sys.stderr)
@@ -50,13 +54,16 @@ def main() -> None:
 
 def _interactive_loop(engine: object) -> None:
     """实现 interactive_loop 对应的内部处理逻辑。"""
-    print("cdex Agent 已启动。输入 exit 或 quit 退出；支持 /clear 和 /compress。")
+    print("cdex Agent 已启动。输入 exit 或 quit 退出。支持 /clear、/compress 和 /plan <任务>。")
     while True:
         message = input("\n你> ").strip()
         if message.lower() in {"exit", "quit"}:
             return
         if message:
-            print(f"\nAgent> {engine.invoke(message, progress_callback=_print_progress)}")
+            try:
+                print(f"\nAgent> {engine.invoke(message, progress_callback=_print_progress)}")
+            except (QueryRejected, SafeguardUnavailable) as error:
+                print(error, file=sys.stderr)
 
 
 def _print_progress(event: dict[str, Any]) -> None:

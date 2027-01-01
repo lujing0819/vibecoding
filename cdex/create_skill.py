@@ -12,11 +12,11 @@ from typing import Any
 from uuid import uuid4
 
 # 复用主程序的聊天模型配置，并要求模型按 Pydantic 结构返回筛选结论。
-from langchain_openai import ChatOpenAI
 from pydantic import BaseModel, Field
 
 # 配置与路径由 cdex 统一管理，避免随启动目录改变输入和输出位置。
 from cdex.config import load_config
+from cdex.model import create_skill_review_model
 from cdex.paths import RSI_SKILLS_ROOT, TRACE_ROOT
 
 
@@ -286,11 +286,8 @@ def main() -> int:
     if not TRACE_ROOT.is_dir():
         print(f"trace 目录不存在：{TRACE_ROOT}", file=sys.stderr)
         return 1
-    # 与主 Agent 使用相同模型连接配置，但固定温度为零以提高提炼稳定性。
     settings = load_config()
-    reviewer = ChatOpenAI(model=settings.model.model_name, api_key=settings.model.api_key,
-                          base_url=settings.model.base_url, temperature=0,
-                          use_responses_api=False).with_structured_output(SkillDecision)
+    reviewer = create_skill_review_model(settings.model).with_structured_output(SkillDecision)
     counts = create_skills(TRACE_ROOT, RSI_SKILLS_ROOT, reviewer)
     print(f"生成 {counts['created']}，跳过 {counts['skipped']}，失败 {counts['failed']}")
     # 有处理失败项时返回非零退出码，便于脚本或任务调度器发现异常。

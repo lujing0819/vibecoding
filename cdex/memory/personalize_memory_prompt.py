@@ -3,13 +3,10 @@
 from __future__ import annotations
 
 import json
-import os
 import sqlite3
 from pathlib import Path
 
-from langchain_openai import ChatOpenAI
-
-from cdex.memory.environment import load_memory_env
+from cdex.model import create_memory_model, load_memory_model_config
 from cdex.paths import (
     MEMORY_DATABASE_PATH,
     PERSONALIZED_MEMORY_PROMPT_PATH,
@@ -136,11 +133,7 @@ def main() -> int:
     if count < TURN_INTERVAL:
         return 0
 
-    load_memory_env()
-    api_key = os.environ.get("BAILIAN_API_KEY") or os.environ.get("OPENAI_API_KEY")
-    model = os.environ.get("MODEL")
-    if not api_key or not model:
-        raise SystemExit(".env 中必须配置 BAILIAN_API_KEY（或 OPENAI_API_KEY）和 MODEL")
+    model_config = load_memory_model_config()
     previous = PERSONALIZED_MEMORY_PROMPT_PATH.read_text(encoding="utf-8-sig")
     dialogue = "\n\n".join(
         f"第 {index} 轮\n用户：{question}\n助手：{answer}"
@@ -150,12 +143,7 @@ def main() -> int:
         f"{GENERATION_INSTRUCTION}\n\n## 用户已有个性化提示词\n{_read_user_prompts()}"
         f"\n\n## 上一版记忆规则\n{previous}\n\n## 最近十轮完整问答\n{dialogue}"
     )
-    response = ChatOpenAI(
-        model=model,
-        api_key=api_key,
-        base_url=os.environ.get("BAILIAN_BASE_URL"),
-        temperature=0.1,
-    ).invoke(instruction)
+    response = create_memory_model(model_config, task="personalize").invoke(instruction)
     content = response.content.strip() if isinstance(response.content, str) else ""
     if not content:
         raise ValueError("模型没有生成个性化记忆提示词")

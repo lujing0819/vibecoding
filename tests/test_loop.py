@@ -6,7 +6,7 @@ import pytest
 from pydantic import ValidationError
 
 import cdex.loop as loop_module
-from cdex.loop import GoalTask, RequestClassification, ScheduledTask, StopTask, TaskLoop, parse_request
+from cdex.loop import GoalTask, PlanTask, RequestClassification, ScheduledTask, StopTask, TaskLoop, parse_request
 
 
 class FakeModel:
@@ -43,6 +43,14 @@ def test_parse_stop_request():
 def test_parse_goal_request():
     model = FakeModel('{"scheduled":false,"goal_mode":true,"stop":false,"task":"修复测试直到全部通过"}')
     assert parse_request("修复测试直到全部通过", model) == GoalTask("修复测试直到全部通过")
+
+
+def test_parse_plan_request_preserves_user_constraints():
+    model = FakeModel('{"scheduled":false,"plan_mode":true,"task":"整理配置"}')
+    question = "请用计划模式整理配置，只修改 config.py"
+
+    assert parse_request(question, model) == PlanTask(question)
+    assert model.schema is RequestClassification
 
 
 @pytest.mark.parametrize("content", [
@@ -97,7 +105,7 @@ def test_run_loop_processes_one_question_and_reuses_engine(tmp_path, monkeypatch
             engine_calls.append("closed")
 
     monkeypatch.setattr(loop_module, "load_config", lambda path: loaded_paths.append(path) or settings)
-    monkeypatch.setattr(loop_module, "ChatOpenAI", lambda **kwargs: FakeModel(
+    monkeypatch.setattr(loop_module, "create_chat_model", lambda config: FakeModel(
         '{"scheduled":false,"interval_seconds":null,"task":null}'
     ))
     monkeypatch.setattr(loop_module, "create_agent_engine", lambda config: FakeEngine())
@@ -129,7 +137,7 @@ def test_scheduled_input_waits_without_requesting_another_question(tmp_path, mon
             closed.append(True)
 
     monkeypatch.setattr(loop_module, "load_config", lambda path: settings)
-    monkeypatch.setattr(loop_module, "ChatOpenAI", lambda **kwargs: FakeModel(
+    monkeypatch.setattr(loop_module, "create_chat_model", lambda config: FakeModel(
         '{"scheduled":true,"interval_seconds":30,"task":"随机打印一个两位数加法"}'
     ))
     monkeypatch.setattr(loop_module, "create_agent_engine", lambda config: FakeEngine())

@@ -3,6 +3,8 @@ import threading
 from http.client import HTTPConnection
 from types import SimpleNamespace
 
+import pytest
+
 from cdex import web
 from cdex.approval import ApprovalOperation
 from cdex.goal import GoalReview
@@ -160,7 +162,7 @@ def test_loop_runs_in_fresh_sessions_without_blocking_chat(tmp_path, monkeypatch
     monkeypatch.setattr(web, "load_config", lambda root: SimpleNamespace(model=SimpleNamespace(
         model_name="test", api_key="test", base_url="https://example.test", temperature=0,
     )))
-    monkeypatch.setattr(web, "ChatOpenAI", Model)
+    monkeypatch.setattr(web, "create_chat_model", lambda config: Model())
     registry = WorkspaceRegistry(factory)
     try:
         result = registry.schedule(str(tmp_path), "每秒检查")
@@ -194,7 +196,7 @@ def test_loop_without_interval_invokes_normal_session_once(tmp_path, monkeypatch
     monkeypatch.setattr(web, "load_config", lambda root: SimpleNamespace(model=SimpleNamespace(
         model_name="test", api_key="test", base_url="https://example.test", temperature=0,
     )))
-    monkeypatch.setattr(web, "ChatOpenAI", Model)
+    monkeypatch.setattr(web, "create_chat_model", lambda config: Model())
     registry = WorkspaceRegistry(lambda project_root: FakeEngine(project_root))
     try:
         result = registry.schedule(str(tmp_path), "你好")
@@ -240,7 +242,7 @@ def test_chat_stream_routes_scheduled_and_stop_requests(tmp_path, monkeypatch):
     monkeypatch.setattr(web, "load_config", lambda root: SimpleNamespace(model=SimpleNamespace(
         model_name="test", api_key="test", base_url="https://example.test", temperature=0,
     )))
-    monkeypatch.setattr(web, "ChatOpenAI", Model)
+    monkeypatch.setattr(web, "create_chat_model", lambda config: Model())
     registry = WorkspaceRegistry(lambda project_root, record_conversation=True: FakeEngine(project_root))
     application = WebApplication(registry)
     try:
@@ -258,14 +260,73 @@ def test_chat_stream_routes_scheduled_and_stop_requests(tmp_path, monkeypatch):
         registry.close()
 
 
-def test_chat_stream_starts_goal_and_reports_verification(tmp_path, monkeypatch):
+def test_chat_stream_routes_explicit_plan_without_classification(tmp_path, monkeypatch):
+    def unexpected_classification(*args):
+        raise AssertionError("/plan 应直接进入计划模式")
+
+    monkeypatch.setattr(web, "parse_request", unexpected_classification)
+    registry = WorkspaceRegistry(FakeEngine)
+    application = WebApplication(registry)
+    events = []
+    try:
+        application.handle_chat_stream(json.dumps({
+            "workspace": str(tmp_path), "message": "/plan 检查项目",
+        }).encode(), events.append)
+        assert events[1]["type"] == "mode"
+        assert events[1]["mode"] == "plan"
+        assert events[-1]["type"] == "done"
+    finally:
+        registry.close()
+
+
+def test_chat_stream_routes_classified_plan_to_agent(tmp_path, monkeypatch):
+    question = "请用计划模式检查项目"
+    calls = []
+
+    class Model:
+        def __init__(self, **kwargs):
+            pass
+
+        def with_structured_output(self, schema):
+            assert schema is RequestClassification
+            return self
+
+        def invoke(self, messages):
+            assert messages[-1] == ("human", question)
+            return RequestClassification(scheduled=False, plan_mode=True)
+
+    class Engine(FakeEngine):
+        def invoke(self, message, progress_callback=None):
+            calls.append(message)
+            return "检查完成"
+
+    monkeypatch.setattr(web, "load_config", lambda root: SimpleNamespace(model=SimpleNamespace(
+        model_name="dummy", api_key="dummy", base_url="https://example.com", temperature=0,
+    )))
+    monkeypatch.setattr(web, "create_chat_model", lambda config: Model())
+    registry = WorkspaceRegistry(Engine)
+    events = []
+    try:
+        WebApplication(registry).handle_chat_stream(json.dumps({
+            "workspace": str(tmp_path), "message": question,
+        }).encode(), events.append)
+        assert events[1]["mode"] == "plan"
+        assert events[-1]["type"] == "done", events[-1]
+        assert events[-1]["answer"] == "检查完成"
+        assert calls == [f"/plan {question}"]
+    finally:
+        registry.close()
+
+
+@pytest.mark.parametrize("message", ["反复修复测试直到通过", "/goal\t修复测试"])
+def test_chat_stream_starts_goal_and_reports_verification(tmp_path, monkeypatch, message):
     completed = threading.Event()
     created = []
     calls = []
 
     class Model:
         def __init__(self, **kwargs):
-            pass
+            assert not message.startswith("/goal")
 
         def with_structured_output(self, schema):
             return self
@@ -303,7 +364,7 @@ def test_chat_stream_starts_goal_and_reports_verification(tmp_path, monkeypatch)
     monkeypatch.setattr(web, "load_config", lambda root: SimpleNamespace(model=SimpleNamespace(
         model_name="test", api_key="test", base_url="https://example.test", temperature=0,
     ), goal=SimpleNamespace(max_attempts=5)))
-    monkeypatch.setattr(web, "ChatOpenAI", Model)
+    monkeypatch.setattr(web, "create_chat_model", lambda config: Model())
     def engine_factory(project_root, review_mode=False, response_format=None):
         if review_mode:
             assert response_format is GoalReview
@@ -316,7 +377,7 @@ def test_chat_stream_starts_goal_and_reports_verification(tmp_path, monkeypatch)
     try:
         assert registry.invoke(str(tmp_path), "先前对话") == "继续对话"
         events = []
-        application.handle_chat_stream(json.dumps({"workspace": str(tmp_path), "message": "反复修复测试直到通过"}).encode(), events.append)
+        application.handle_chat_stream(json.dumps({"workspace": str(tmp_path), "message": message}).encode(), events.append)
         assert events[-1] == {"type": "goal_started", "message": "目标任务已启动", "goal_started": True, "goal": "修复测试"}
         assert {event["mode"] for event in events if event["type"] == "mode"} == {"goal"}
         assert completed.wait(2)
@@ -339,6 +400,16 @@ def test_chat_stream_starts_goal_and_reports_verification(tmp_path, monkeypatch)
         assert registry.invoke(str(tmp_path), "后续对话") == "继续对话"
         assert len(created) == 2
         assert calls == ["先前对话", "修复测试", "后续对话"]
+    finally:
+        registry.close()
+
+
+def test_goal_command_requires_an_objective(tmp_path):
+    registry = WorkspaceRegistry(FakeEngine)
+    try:
+        with pytest.raises(ValueError, match="/goal <目标>"):
+            registry.schedule(str(tmp_path), " /goal \t ")
+        assert registry.task_events(str(tmp_path))["events"] == []
     finally:
         registry.close()
 
@@ -373,7 +444,7 @@ def test_goal_uses_fresh_review_engine_for_each_attempt(tmp_path, monkeypatch):
         model=SimpleNamespace(model_name="test", api_key="test", base_url="https://example.test", temperature=0),
         goal=SimpleNamespace(max_attempts=5),
     ))
-    monkeypatch.setattr(web, "ChatOpenAI", lambda **kwargs: object())
+    monkeypatch.setattr(web, "create_chat_model", lambda config: object())
     registry = WorkspaceRegistry(lambda project_root, review_mode=False, response_format=None: Engine(review_mode))
     original_record_event = registry._record_goal_event
 
@@ -408,7 +479,7 @@ def test_goal_submits_one_trace_after_all_attempts(tmp_path, monkeypatch):
         model=SimpleNamespace(model_name="test", api_key="key", base_url="https://example.test", temperature=0),
         goal=SimpleNamespace(max_attempts=2),
     ))
-    monkeypatch.setattr(web, "ChatOpenAI", lambda **kwargs: object())
+    monkeypatch.setattr(web, "create_chat_model", lambda config: object())
 
     class Engine:
         def __init__(self, review_mode):
@@ -624,6 +695,7 @@ def test_web_page_routes_all_messages_through_chat_stream():
     assert "loopArmed" not in WEB_PAGE
     assert "event.type==='scheduled'||event.type==='goal_started'||event.type==='stopped'" in WEB_PAGE
     assert "agentMode.textContent={goal:'目标模式',loop:'定时模式',normal:'普通模式'" in WEB_PAGE
+    assert "plan:'计划模式'" in WEB_PAGE
     assert "else if(event.type==='goal_attempt')addLoop('开始第 '+event.attempt+'/'+event.max_attempts+' 次尝试：'" in WEB_PAGE
     assert "else if(event.type==='scheduled_progress')addLoop(event.task+'：'+(event.text||'执行中'))" in WEB_PAGE
     assert "event.text||event.message||'后台任务状态已更新'" in WEB_PAGE

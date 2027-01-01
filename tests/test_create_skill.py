@@ -150,7 +150,7 @@ def test_main_uses_fixed_directories(tmp_path, monkeypatch):
             assert schema is SkillDecision
             return self
 
-    monkeypatch.setattr(create_skill, "ChatOpenAI", lambda **kwargs: Model())
+    monkeypatch.setattr(create_skill, "create_skill_review_model", lambda config: Model())
     calls = []
     monkeypatch.setattr(create_skill, "create_skills", lambda *args: calls.append(args) or {
         "created": 0, "skipped": 0, "failed": 0,

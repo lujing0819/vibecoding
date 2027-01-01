@@ -21,6 +21,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=9,<10"]
+safeguard = ["llama-cpp-python>=0.3,<0.4"]
 
 [project.scripts]
 cdex = "cdex.cli:main"

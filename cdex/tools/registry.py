@@ -8,16 +8,14 @@ from pathlib import Path
 
 # BaseTool 是所有 LangChain 工具的共同基类，作为注册表的统一返回类型。
 from langchain_core.tools import BaseTool
-# OpenAIEmbeddings 连接百炼的 OpenAI 兼容 embedding 接口，为大文件 RAG 建索引。
-from langchain_openai import OpenAIEmbeddings
-
 # AgentConfig 集中提供项目根目录、模型、搜索、文件读取和 rerank 配置。
 from cdex.config import AgentConfig
 from cdex.events import EventDispatcher
+from cdex.model import create_embeddings, create_reranker
 # code_tool 依赖 Docker backend，但仍由统一注册表创建。
 from cdex.tools.code_tool import create_code_tool
 # 文件读取工具按 token 数在全文、摘要和 RAG 三种策略间切换。
-from cdex.tools.file_reader import BailianReranker, create_query_read_file_tool
+from cdex.tools.file_reader import create_query_read_file_tool
 # LSP 工具集合提供定义跳转、引用查找和调用层次能力。
 from cdex.tools.lsp import create_lsp_tools
 # 本地执行工具仅运行静态分析确认没有宿主机副作用的 Python。
@@ -92,25 +90,6 @@ def build_agent_tools(
     semantic_search = create_semantic_search_tool(
         SemanticSearchService(config.project_root, embedder=embedder)
     )
-    # 大文件读取使用百炼 embedding。chunk_size=20 遵守接口单批最多 20 条限制。
-    embeddings = OpenAIEmbeddings(
-        # embedding 模型名称来自 ~/.cdex/.env 中的 BAILIAN_EMBEDDING_MODEL。
-        model=config.model.embedding_model,
-        # 百炼聊天、embedding 和 rerank 共用同一个 API Key。
-        api_key=config.model.api_key,
-        # 使用与聊天模型一致的 OpenAI 兼容服务根地址。
-        base_url=config.model.base_url,
-        # 百炼接口限制单批文本数不超过 20，显式配置可避免 400 错误。
-        chunk_size=20,
-        # 不使用 OpenAI 模型名推断上下文长度，避免第三方模型 tokenizer 不兼容。
-        check_embedding_ctx_length=False,
-    )
-    # 初步向量召回后，通过百炼 rerank 模型提高与用户 query 的相关性排序。
-    reranker = BailianReranker(
-        api_key=config.model.api_key,
-        model=config.model.rerank_model,
-        base_url=config.model.rerank_base_url,
-    )
     # query_read_file 同时注入 workspace、阈值、LLM、embedding 和 reranker。
     query_read_file = create_query_read_file_tool(
         # 限制文件读取范围为当前项目。
@@ -120,11 +99,11 @@ def build_agent_tools(
         # 用于中型文件摘要及 RAG 片段最终回答。
         model,
         # 用于建立和加载持久化向量索引。
-        embeddings=embeddings,
+        embeddings=create_embeddings(config.model),
         # 写入索引元数据；模型变化时触发索引重建。
         embedding_model=config.model.embedding_model,
         # 对向量召回候选进行二次重排。
-        reranker=reranker,
+        reranker=create_reranker(config.model),
     )
     # LSP 服务同样限制在当前项目根目录，返回一组独立工具。
     lsp_tools = create_lsp_tools(config.project_root)

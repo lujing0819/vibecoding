@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import hashlib
-import os
 import re
 import sqlite3
 import sys
@@ -12,10 +11,9 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-from langchain_openai import ChatOpenAI
 from pydantic import BaseModel, Field
 
-from cdex.memory.environment import load_memory_env
+from cdex.model import create_memory_model, load_memory_model_config
 from cdex.paths import MEMORY_DATABASE_PATH, MEMORY_ROOT, PERSONALIZED_MEMORY_PROMPT_PATH, USER_DATA_ROOT
 
 ROOT = USER_DATA_ROOT
@@ -53,11 +51,6 @@ WHERE json_extract(p.data, '$.type') = 'text'
   AND trim(json_extract(p.data, '$.text')) <> ''
 ORDER BY m.time_created, p.time_created
 """
-
-
-def load_env() -> None:
-    """加载并返回所需数据。"""
-    load_memory_env()
 
 
 def read_state() -> dict:
@@ -152,12 +145,7 @@ def write_notes(items: list[dict], batch: list[dict]) -> None:
 
 def main() -> int:
     """解析入口参数并执行该模块的主流程。"""
-    load_env()
-    api_key = os.environ.get("BAILIAN_API_KEY") or os.environ.get("OPENAI_API_KEY")
-    base_url = os.environ.get("BAILIAN_BASE_URL")
-    model = os.environ.get("MODEL")
-    if not api_key or not model:
-        raise SystemExit(".env 中必须配置 BAILIAN_API_KEY（或 OPENAI_API_KEY）和 MODEL")
+    model_config = load_memory_model_config()
 
     state = read_state()
     rows = read_rows(int(state.get("last_time_created", 0)))
@@ -170,7 +158,7 @@ def main() -> int:
         personalized = PERSONALIZED_MEMORY_PROMPT_PATH.read_text(encoding="utf-8-sig").strip()
         if personalized:
             prompt_template += "\n\n## 用户近期记忆选择补充规则\n\n" + personalized
-    extractor = ChatOpenAI(model=model, api_key=api_key, base_url=base_url, temperature=0.1).with_structured_output(MemoryExtraction)
+    extractor = create_memory_model(model_config, task="extract").with_structured_output(MemoryExtraction)
     for start in range(0, len(rows), BATCH_SIZE):
         batch = rows[start : start + BATCH_SIZE]
         dialogue = "\n".join(

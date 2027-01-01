@@ -34,10 +34,8 @@ def test_personalized_prompt_updates_after_ten_turns(monkeypatch, tmp_path):
             assert "question 10" in instruction
             return FakeResponse()
 
-    monkeypatch.setattr(prompt, "load_memory_env", lambda: None)
-    monkeypatch.setenv("BAILIAN_API_KEY", "key")
-    monkeypatch.setenv("MODEL", "model")
-    monkeypatch.setattr(prompt, "ChatOpenAI", lambda **kwargs: FakeModel())
+    monkeypatch.setattr(prompt, "load_memory_model_config", lambda: object())
+    monkeypatch.setattr(prompt, "create_memory_model", lambda config, *, task: FakeModel())
 
     assert prompt.main() == 0
     assert "提高权重" in prompt_path.read_text(encoding="utf-8")
